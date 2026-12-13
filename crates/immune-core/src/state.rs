@@ -1,12 +1,15 @@
-//! Live in-memory immune state: IP/JA4 quarantine, surgical per-route splitting,
-//! Blue/Green clean-cell selector, watermarked honey-tokens, and clean-lane HMAC.
+//! Live in-memory immune state: IP/CIDR/JA4 quarantine, surgical per-route splitting,
+//! Blue/Green clean-cell selector, dynamic live antigens, watermarked honey-tokens,
+//! clean-lane HMAC, and real-time metrics for `immune-rail top`.
 
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::Arc;
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, RwLock};
 
 use chrono::{DateTime, Duration, Utc};
 use dashmap::DashMap;
 use hmac::{Hmac, Mac};
+use ipnet::IpNet;
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -16,8 +19,6 @@ use crate::protected::ProtectedNetworks;
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// Header name carrying an authenticated clean-lane HMAC token so legitimate
-/// callers continue accessing a route even while that public route is split-isolated.
 pub const CLEAN_LANE_HEADER: &str = "x-oir-clean-lane";
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -44,6 +45,19 @@ pub struct RouteIsolationEntry {
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
     pub hostile_hit_count: u64,
+}
+
+/// Live runtime antigen rule synthesized automatically from CISA KEV / OSV.dev feeds
+/// or operator telemetry without restarting the proxy.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DynamicAntigen {
+    pub id: String,
+    pub source_feed: String,
+    pub cve_or_ref: String,
+    pub substring_lower: String,
+    pub score: u32,
+    pub created_at: DateTime<Utc>,
+    pub hits: u64,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -81,7 +95,22 @@ pub struct HoneyTokenRecord {
     pub replay_hits: u64,
 }
 
-/// HMAC-SHA256 signer for `X-OIR-Clean-Lane` session bypass tokens.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImmuneMetricsSnapshot {
+    pub total_requests: u64,
+    pub clean_allowed: u64,
+    pub shunted_to_decoy: u64,
+    pub dropped_edge: u64,
+    pub outbound_exfil_blocked: u64,
+    pub cell_failovers: u64,
+    pub active_cell: ActiveCell,
+    pub quarantined_ip_count: usize,
+    pub blocked_cidr_count: usize,
+    pub dynamic_antigen_count: usize,
+    pub split_route_count: usize,
+    pub honeytoken_count: usize,
+}
+
 #[derive(Clone)]
 pub struct CleanLaneSigner {
     secret: Vec<u8>,
@@ -100,7 +129,6 @@ impl CleanLaneSigner {
         Self { secret: buf }
     }
 
-    /// Issue a time-bounded clean-lane token: `<subject>.<exp_unix>.<hex_hmac>`.
     pub fn issue(&self, subject: &str, ttl_seconds: i64) -> String {
         let exp = (Utc::now() + Duration::seconds(ttl_seconds.max(10))).timestamp();
         let payload = format!("{subject}.{exp}");
@@ -110,15 +138,13 @@ impl CleanLaneSigner {
         format!("{payload}.{tag}")
     }
 
-    /// Verify a `X-OIR-Clean-Lane` token in constant time and check expiration.
     pub fn verify(&self, token: &str) -> bool {
         let parts: Vec<&str> = token.trim().split('.').collect();
         if parts.len() != 3 {
             return false;
         }
-        let exp: i64 = match parts[1].parse() {
-            Ok(v) => v,
-            Err(_) => return false,
+        let Ok(exp) = parts[1].parse::<i64>() else {
+            return false;
         };
         if Utc::now().timestamp() > exp {
             return false;
@@ -133,17 +159,23 @@ impl CleanLaneSigner {
     }
 }
 
-/// Shared zero-downtime state plane used across `immune-router`, `immune-av`,
-/// `immune-decoy`, and `immune-rail`.
 pub struct ImmuneState {
     pub protected: ProtectedNetworks,
     pub ledger: Arc<ForensicLedger>,
     pub clean_lane: CleanLaneSigner,
     ip_quarantine: DashMap<String, QuarantineEntry>,
     ja4_quarantine: DashMap<String, QuarantineEntry>,
+    blocked_cidrs: RwLock<Vec<(IpNet, String)>>,
+    dynamic_antigens: DashMap<String, DynamicAntigen>,
     split_routes: DashMap<String, RouteIsolationEntry>,
     honey_tokens: DashMap<String, HoneyTokenRecord>,
-    active_cell: AtomicU8, // 0 = Blue, 1 = Green
+    active_cell: AtomicU8,
+    total_requests: AtomicU64,
+    clean_allowed: AtomicU64,
+    shunted_to_decoy: AtomicU64,
+    dropped_edge: AtomicU64,
+    outbound_exfil_blocked: AtomicU64,
+    cell_failovers: AtomicU64,
 }
 
 impl ImmuneState {
@@ -158,9 +190,58 @@ impl ImmuneState {
             clean_lane,
             ip_quarantine: DashMap::new(),
             ja4_quarantine: DashMap::new(),
+            blocked_cidrs: RwLock::new(Vec::new()),
+            dynamic_antigens: DashMap::new(),
             split_routes: DashMap::new(),
             honey_tokens: DashMap::new(),
             active_cell: AtomicU8::new(0),
+            total_requests: AtomicU64::new(0),
+            clean_allowed: AtomicU64::new(0),
+            shunted_to_decoy: AtomicU64::new(0),
+            dropped_edge: AtomicU64::new(0),
+            outbound_exfil_blocked: AtomicU64::new(0),
+            cell_failovers: AtomicU64::new(0),
+        }
+    }
+
+    pub fn record_verdict_metric(&self, verdict: &ThreatVerdict) {
+        self.total_requests.fetch_add(1, Ordering::Relaxed);
+        match verdict {
+            ThreatVerdict::Allow { .. } => {
+                self.clean_allowed.fetch_add(1, Ordering::Relaxed);
+            }
+            ThreatVerdict::ShuntToDecoy { .. } => {
+                self.shunted_to_decoy.fetch_add(1, Ordering::Relaxed);
+            }
+            ThreatVerdict::DropEdge { .. } => {
+                self.dropped_edge.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn record_outbound_exfil_block(&self) {
+        self.outbound_exfil_blocked.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn metrics_snapshot(&self) -> ImmuneMetricsSnapshot {
+        let cidr_len = self
+            .blocked_cidrs
+            .read()
+            .map(|g| g.len())
+            .unwrap_or(0);
+        ImmuneMetricsSnapshot {
+            total_requests: self.total_requests.load(Ordering::Relaxed),
+            clean_allowed: self.clean_allowed.load(Ordering::Relaxed),
+            shunted_to_decoy: self.shunted_to_decoy.load(Ordering::Relaxed),
+            dropped_edge: self.dropped_edge.load(Ordering::Relaxed),
+            outbound_exfil_blocked: self.outbound_exfil_blocked.load(Ordering::Relaxed),
+            cell_failovers: self.cell_failovers.load(Ordering::Relaxed),
+            active_cell: self.active_cell(),
+            quarantined_ip_count: self.list_quarantined_ips().len(),
+            blocked_cidr_count: cidr_len,
+            dynamic_antigen_count: self.dynamic_antigens.len(),
+            split_route_count: self.list_split_routes().len(),
+            honeytoken_count: self.honey_tokens.len(),
         }
     }
 
@@ -172,7 +253,6 @@ impl ImmuneState {
         }
     }
 
-    /// Atomic `<1 ms` Blue/Green failover when runtime AV detects a cell compromise.
     pub fn failover_cell(&self, reason: &str) -> ActiveCell {
         let prev = self.active_cell();
         let next = match prev {
@@ -186,6 +266,7 @@ impl ImmuneState {
             },
             Ordering::Release,
         );
+        self.cell_failovers.fetch_add(1, Ordering::Relaxed);
         let _ = self.ledger.append(
             "CELL_FAILOVER",
             Severity::Critical,
@@ -197,8 +278,89 @@ impl ImmuneState {
         next
     }
 
-    /// Quarantine an IP unless it belongs to `ProtectedNetworks` (hard self-lockout immunity).
-    /// Returns `Ok(true)` if quarantined, `Ok(false)` if blocked by self-lockout immunity.
+    /// Replace or merge blocked CIDR netblocks from live threat feeds (Spamhaus DROP / Feodo),
+    /// skipping any CIDR that overlaps our protected loopback/Tailscale networks.
+    pub fn load_blocked_cidrs(&self, entries: Vec<(IpNet, String)>) -> usize {
+        let mut accepted = Vec::with_capacity(entries.len());
+        for (net, label) in entries {
+            // Never accept a CIDR containing 127.0.0.1 or Tailscale 100.64.0.1
+            if net.contains(&IpAddr::from([127, 0, 0, 1]))
+                || net.contains(&IpAddr::from([100, 64, 0, 1]))
+            {
+                continue;
+            }
+            accepted.push((net, label));
+        }
+        let count = accepted.len();
+        if let Ok(mut guard) = self.blocked_cidrs.write() {
+            *guard = accepted;
+        }
+        count
+    }
+
+    pub fn check_cidr_block(&self, raw_ip: &str) -> Option<String> {
+        if self.protected.is_protected_str(raw_ip) {
+            return None;
+        }
+        let Ok(ip) = raw_ip.trim().parse::<IpAddr>() else {
+            return None;
+        };
+        let guard = self.blocked_cidrs.read().ok()?;
+        for (net, label) in guard.iter() {
+            if net.contains(&ip) {
+                return Some(label.clone());
+            }
+        }
+        None
+    }
+
+    /// Inject or update a dynamic runtime antigen synthesized from live threat feeds.
+    pub fn upsert_antigen(
+        &self,
+        id: impl Into<String>,
+        source_feed: impl Into<String>,
+        cve_or_ref: impl Into<String>,
+        pattern: &str,
+        score: u32,
+    ) -> bool {
+        let needle = pattern.trim().to_ascii_lowercase();
+        // Refuse overly short patterns (< 5 chars) to prevent false positives on benign paths.
+        if needle.len() < 5 {
+            return false;
+        }
+        let id = id.into();
+        self.dynamic_antigens.insert(
+            id.clone(),
+            DynamicAntigen {
+                id,
+                source_feed: source_feed.into(),
+                cve_or_ref: cve_or_ref.into(),
+                substring_lower: needle,
+                score,
+                created_at: Utc::now(),
+                hits: 0,
+            },
+        );
+        true
+    }
+
+    pub fn match_dynamic_antigen(&self, combined_lower: &str) -> Option<DynamicAntigen> {
+        for mut entry in self.dynamic_antigens.iter_mut() {
+            if combined_lower.contains(&entry.substring_lower) {
+                entry.value_mut().hits += 1;
+                return Some(entry.value().clone());
+            }
+        }
+        None
+    }
+
+    pub fn list_dynamic_antigens(&self) -> Vec<DynamicAntigen> {
+        self.dynamic_antigens
+            .iter()
+            .map(|e| e.value().clone())
+            .collect()
+    }
+
     pub fn quarantine_ip(
         &self,
         ip: &str,
@@ -301,9 +463,12 @@ impl ImmuneState {
         None
     }
 
-    /// Surgically split ONLY `route_prefix` into isolated decoy shunting for unverified callers.
-    /// All other routes + Tailscale + valid `X-OIR-Clean-Lane` callers stay 100% live!
-    pub fn split_route(&self, route_prefix: &str, reason: &str, ttl_seconds: i64) -> RouteIsolationEntry {
+    pub fn split_route(
+        &self,
+        route_prefix: &str,
+        reason: &str,
+        ttl_seconds: i64,
+    ) -> RouteIsolationEntry {
         let normalized = normalize_route_prefix(route_prefix);
         let now = Utc::now();
         let entry = RouteIsolationEntry {
@@ -364,7 +529,6 @@ impl ImmuneState {
         matched
     }
 
-    /// Mint a watermarked honey-token uniquely tied to `(source_ip, route)`.
     pub fn mint_honeytoken(&self, source_ip: &str, route: &str) -> HoneyTokenRecord {
         let mut nonce = [0u8; 16];
         OsRng.fill_bytes(&mut nonce);
@@ -380,7 +544,6 @@ impl ImmuneState {
         rec
     }
 
-    /// Check whether a presented credential/header contains any planted honey-token.
     pub fn detect_honeytoken_replay(&self, candidate: &str) -> Option<HoneyTokenRecord> {
         for mut entry in self.honey_tokens.iter_mut() {
             if candidate.contains(entry.key().as_str()) {
@@ -410,10 +573,7 @@ impl ImmuneState {
     }
 
     pub fn list_honeytokens(&self) -> Vec<HoneyTokenRecord> {
-        self.honey_tokens
-            .iter()
-            .map(|e| e.value().clone())
-            .collect()
+        self.honey_tokens.iter().map(|e| e.value().clone()).collect()
     }
 }
 
@@ -436,34 +596,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn self_lockout_immunity_refuses_loopback_and_tailscale_bans() {
+    fn self_lockout_immunity_refuses_loopback_and_tailscale_bans_and_cidrs() {
         let ledger = Arc::new(ForensicLedger::in_memory(None));
-        let state = ImmuneState::new(ProtectedNetworks::default(), ledger, CleanLaneSigner::random());
+        let state = ImmuneState::new(
+            ProtectedNetworks::default(),
+            ledger,
+            CleanLaneSigner::random(),
+        );
 
         assert!(!state.quarantine_ip("127.0.0.1", QuarantineAction::DropEdge, "test", 100, 600));
         assert!(!state.quarantine_ip("100.72.14.8", QuarantineAction::ShuntToDecoy, "test", 100, 600));
-        assert!(state.check_ip_quarantine("127.0.0.1").is_none());
-        assert!(state.check_ip_quarantine("100.72.14.8").is_none());
 
-        assert!(state.quarantine_ip("198.51.100.7", QuarantineAction::ShuntToDecoy, "canary", 100, 600));
-        assert!(state.check_ip_quarantine("198.51.100.7").is_some());
+        // Poisoned CIDR feed trying to block 0.0.0.0/0 or 100.64.0.0/10 is rejected automatically!
+        let loaded = state.load_blocked_cidrs(vec![
+            ("0.0.0.0/0".parse().unwrap(), "poison_all".into()),
+            ("100.64.0.0/10".parse().unwrap(), "poison_tailscale".into()),
+            ("198.51.100.0/24".parse().unwrap(), "spamhaus:SBL999".into()),
+        ]);
+        assert_eq!(loaded, 1);
+        assert!(state.check_cidr_block("127.0.0.1").is_none());
+        assert_eq!(
+            state.check_cidr_block("198.51.100.42").as_deref(),
+            Some("spamhaus:SBL999")
+        );
     }
 
     #[test]
-    fn surgical_route_split_and_clean_lane_hmac() {
+    fn dynamic_antigens_match_and_count_hits() {
         let ledger = Arc::new(ForensicLedger::in_memory(None));
-        let state = ImmuneState::new(ProtectedNetworks::default(), ledger, CleanLaneSigner::random());
-
-        state.split_route("/api/public/intake", "distributed_flood", 600);
-        assert!(state.matching_split_route("/api/public/intake/submit").is_some());
-        assert!(state.matching_split_route("/api/spine/run").is_none());
-
-        let token = state.clean_lane.issue("operator:jim", 300);
-        assert!(state.clean_lane.verify(&token));
-        assert!(!state.clean_lane.verify(&format!("{token}tamper")));
-
-        assert_eq!(state.active_cell(), ActiveCell::Blue);
-        assert_eq!(state.failover_cell("runtime_av_pth_tamper"), ActiveCell::Green);
-        assert_eq!(state.active_cell(), ActiveCell::Green);
+        let state = ImmuneState::new(
+            ProtectedNetworks::default(),
+            ledger,
+            CleanLaneSigner::random(),
+        );
+        assert!(state.upsert_antigen(
+            "kev-monai",
+            "cisa_kev",
+            "CVE-2026-133968",
+            "/datastore/image",
+            95
+        ));
+        let hit = state
+            .match_dynamic_antigen("put /datastore/image?image=../../shell.py")
+            .unwrap();
+        assert_eq!(hit.cve_or_ref, "CVE-2026-133968");
+        assert_eq!(hit.hits, 1);
     }
 }

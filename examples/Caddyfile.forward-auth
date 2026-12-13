@@ -1,0 +1,20 @@
+# 3-Line Drop-In Caddy Integration (`/_oir/authz` Forward-Auth)
+#
+# Start open-immune-rail sidecar on localhost:
+#   immune-rail proxy --listen 127.0.0.1:8798 --control-bind 127.0.0.1:8797
+#
+# Then drop `forward_auth` into any existing Caddy site block:
+
+app.example.com {
+	tls {
+		protocols tls1.3
+	}
+
+	# Inspect every inbound request in <50 us via open-immune-rail
+	forward_auth 127.0.0.1:8798 {
+		uri /_oir/authz
+		copy_headers X-OIR-Verdict X-OIR-Active-Cell
+	}
+
+	reverse_proxy 127.0.0.1:5000
+}

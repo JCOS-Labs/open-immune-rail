@@ -1,21 +1,22 @@
-//! Append-only SHA-256 hash-chained & Ed25519-signed forensic ledger.
+//! Append-only SHA-256 hash-chained & Triple-Signed Post-Quantum Forensic Ledger.
 //!
-//! Persists events durably in `redb` (when a path is supplied) or in-memory
-//! for fast ephemeral testing, and provides full cryptographic chain auditing.
+//! Every forensic event is simultaneously signed by THREE independent cryptographic
+//! families: Classical `Ed25519` + NIST FIPS 204 `ML-DSA-65` (lattice) +
+//! NIST FIPS 205 `SLH-DSA-SHA2-128f` (stateless SHA-256 hash-based).
 
 use std::path::Path;
 use std::sync::Mutex;
 
 use anyhow::{Context, Result};
 use chrono::Utc;
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use rand_core::OsRng;
 use redb::{Database, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-const EVENTS_TABLE: TableDefinition<u64, &str> = TableDefinition::new("forensic_events");
+use crate::pqc::{TripleKeyring, TriplePublicKeys, TripleSignature, verify_triple_signature};
+
+const EVENTS_TABLE: TableDefinition<u64, &str> = TableDefinition::new("forensic_events_v1");
 const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -40,23 +41,24 @@ pub struct ForensicEvent {
     pub details: Value,
     pub prev_hash: String,
     pub event_hash: String,
-    pub ed25519_sig_hex: String,
-    pub signer_pub_hex: String,
+    pub signatures: TripleSignature,
+    pub signers: TriplePublicKeys,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChainVerificationReport {
     pub valid: bool,
+    pub crypto_suite: String,
     pub event_count: usize,
     pub head_hash: String,
-    pub signer_pub_hex: String,
+    pub ed25519_pub_hex: String,
     pub failure_reason: Option<String>,
 }
 
 struct LedgerInner {
     db: Option<Database>,
     memory: Vec<ForensicEvent>,
-    signing_key: SigningKey,
+    keyring: TripleKeyring,
 }
 
 pub struct ForensicLedger {
@@ -64,8 +66,8 @@ pub struct ForensicLedger {
 }
 
 impl ForensicLedger {
-    /// Open or create a durable `redb`-backed forensic ledger.
-    pub fn open(path: &Path, signing_key: Option<SigningKey>) -> Result<Self> {
+    /// Open or create a durable `redb`-backed PQC forensic ledger (with sibling `.keyring.json`).
+    pub fn open(path: &Path, keyring: Option<TripleKeyring>) -> Result<Self> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -74,7 +76,6 @@ impl ForensicLedger {
         let db = Database::create(path)
             .with_context(|| format!("failed to open redb forensic ledger at {}", path.display()))?;
 
-        // Hydrate existing events so sequence/head hash continue seamlessly across restarts.
         let mut memory = Vec::new();
         {
             let write_txn = db.begin_write()?;
@@ -92,34 +93,44 @@ impl ForensicLedger {
             }
         }
 
-        let key = signing_key.unwrap_or_else(|| SigningKey::generate(&mut OsRng));
+        let kr = match keyring {
+            Some(k) => k,
+            None => {
+                let kr_path = path.with_extension("keyring.json");
+                TripleKeyring::load_or_create(&kr_path)?
+            }
+        };
+
         Ok(Self {
             inner: Mutex::new(LedgerInner {
                 db: Some(db),
                 memory,
-                signing_key: key,
+                keyring: kr,
             }),
         })
     }
 
-    /// Create an in-memory forensic ledger (ideal for tests or air-gapped read-only decoys).
-    pub fn in_memory(signing_key: Option<SigningKey>) -> Self {
-        let key = signing_key.unwrap_or_else(|| SigningKey::generate(&mut OsRng));
+    /// Create an in-memory PQC triple-signed forensic ledger.
+    pub fn in_memory(keyring: Option<TripleKeyring>) -> Self {
+        let kr = keyring.unwrap_or_else(|| TripleKeyring::generate().expect("PQC keygen"));
         Self {
             inner: Mutex::new(LedgerInner {
                 db: None,
                 memory: Vec::new(),
-                signing_key: key,
+                keyring: kr,
             }),
         }
     }
 
-    pub fn verifying_key_hex(&self) -> String {
-        let guard = self.inner.lock().expect("ledger lock poisoned");
-        hex::encode(guard.signing_key.verifying_key().to_bytes())
+    pub fn public_keys(&self) -> TriplePublicKeys {
+        self.inner
+            .lock()
+            .expect("ledger lock poisoned")
+            .keyring
+            .public_keys()
     }
 
-    /// Append a new hash-chained and Ed25519-signed forensic event.
+    /// Append a new SHA-256 hash-chained and Triple-Signed (`Ed25519 + ML-DSA-65 + SLH-DSA-128f`) event.
     pub fn append(
         &self,
         category: impl Into<String>,
@@ -139,7 +150,6 @@ impl ForensicLedger {
         let timestamp_utc = Utc::now().to_rfc3339();
         let category = category.into();
         let action_taken = action_taken.into();
-        let signer_pub_hex = hex::encode(guard.signing_key.verifying_key().to_bytes());
 
         let event_hash = compute_event_hash(
             seq,
@@ -153,8 +163,8 @@ impl ForensicLedger {
             &prev_hash,
         )?;
 
-        let sig = guard.signing_key.sign(event_hash.as_bytes());
-        let ed25519_sig_hex = hex::encode(sig.to_bytes());
+        let signatures = guard.keyring.sign(event_hash.as_bytes())?;
+        let signers = guard.keyring.public_keys();
 
         let ev = ForensicEvent {
             seq,
@@ -167,8 +177,8 @@ impl ForensicLedger {
             details,
             prev_hash,
             event_hash,
-            ed25519_sig_hex,
-            signer_pub_hex,
+            signatures,
+            signers,
         };
 
         if let Some(db) = &guard.db {
@@ -185,16 +195,9 @@ impl ForensicLedger {
         Ok(ev)
     }
 
-    /// Return the most recent `limit` forensic events (newest first).
     pub fn recent(&self, limit: usize) -> Vec<ForensicEvent> {
         let guard = self.inner.lock().expect("ledger lock poisoned");
-        guard
-            .memory
-            .iter()
-            .rev()
-            .take(limit)
-            .cloned()
-            .collect()
+        guard.memory.iter().rev().take(limit).cloned().collect()
     }
 
     pub fn len(&self) -> usize {
@@ -205,15 +208,16 @@ impl ForensicLedger {
         self.len() == 0
     }
 
-    /// Verify every hash link AND every Ed25519 signature across the entire ledger.
+    /// Verify every SHA-256 hash link AND all three cryptographic signatures on every event.
     pub fn verify_chain(&self) -> ChainVerificationReport {
         let guard = self.inner.lock().expect("ledger lock poisoned");
-        let signer_pub_hex = hex::encode(guard.signing_key.verifying_key().to_bytes());
-        verify_events(&guard.memory, &signer_pub_hex)
+        let ed_pub = guard.keyring.public_keys().ed25519_pub_hex;
+        verify_events(&guard.memory, &ed_pub)
     }
 }
 
-pub fn verify_events(events: &[ForensicEvent], default_pub_hex: &str) -> ChainVerificationReport {
+pub fn verify_events(events: &[ForensicEvent], default_ed_pub: &str) -> ChainVerificationReport {
+    const SUITE: &str = "Ed25519+ML-DSA-65(FIPS204)+SLH-DSA-SHA2-128f(FIPS205)";
     let mut expected_prev = GENESIS_HASH.to_string();
     let mut expected_seq = 1u64;
 
@@ -221,21 +225,20 @@ pub fn verify_events(events: &[ForensicEvent], default_pub_hex: &str) -> ChainVe
         if ev.seq != expected_seq {
             return ChainVerificationReport {
                 valid: false,
+                crypto_suite: SUITE.into(),
                 event_count: events.len(),
                 head_hash: expected_prev,
-                signer_pub_hex: default_pub_hex.to_string(),
-                failure_reason: Some(format!(
-                    "sequence gap: expected {}, got {}",
-                    expected_seq, ev.seq
-                )),
+                ed25519_pub_hex: default_ed_pub.into(),
+                failure_reason: Some(format!("sequence gap: expected {}, got {}", expected_seq, ev.seq)),
             };
         }
         if ev.prev_hash != expected_prev {
             return ChainVerificationReport {
                 valid: false,
+                crypto_suite: SUITE.into(),
                 event_count: events.len(),
                 head_hash: expected_prev.clone(),
-                signer_pub_hex: default_pub_hex.to_string(),
+                ed25519_pub_hex: default_ed_pub.into(),
                 failure_reason: Some(format!(
                     "prev_hash mismatch at seq {}: expected {}, got {}",
                     ev.seq, expected_prev, ev.prev_hash
@@ -257,9 +260,10 @@ pub fn verify_events(events: &[ForensicEvent], default_pub_hex: &str) -> ChainVe
             Err(err) => {
                 return ChainVerificationReport {
                     valid: false,
+                    crypto_suite: SUITE.into(),
                     event_count: events.len(),
                     head_hash: expected_prev,
-                    signer_pub_hex: default_pub_hex.to_string(),
+                    ed25519_pub_hex: default_ed_pub.into(),
                     failure_reason: Some(format!("hash error at seq {}: {err}", ev.seq)),
                 };
             }
@@ -267,66 +271,25 @@ pub fn verify_events(events: &[ForensicEvent], default_pub_hex: &str) -> ChainVe
         if recomputed != ev.event_hash {
             return ChainVerificationReport {
                 valid: false,
+                crypto_suite: SUITE.into(),
                 event_count: events.len(),
                 head_hash: expected_prev,
-                signer_pub_hex: default_pub_hex.to_string(),
+                ed25519_pub_hex: default_ed_pub.into(),
                 failure_reason: Some(format!("event_hash tampered at seq {}", ev.seq)),
             };
         }
-
-        // Verify Ed25519 signature over event_hash
-        let pub_bytes = match hex::decode(&ev.signer_pub_hex) {
-            Ok(b) if b.len() == 32 => {
-                let mut arr = [0u8; 32];
-                arr.copy_from_slice(&b);
-                arr
-            }
-            _ => {
-                return ChainVerificationReport {
-                    valid: false,
-                    event_count: events.len(),
-                    head_hash: expected_prev,
-                    signer_pub_hex: default_pub_hex.to_string(),
-                    failure_reason: Some(format!("invalid signer_pub_hex at seq {}", ev.seq)),
-                };
-            }
-        };
-        let sig_bytes = match hex::decode(&ev.ed25519_sig_hex) {
-            Ok(b) if b.len() == 64 => {
-                let mut arr = [0u8; 64];
-                arr.copy_from_slice(&b);
-                arr
-            }
-            _ => {
-                return ChainVerificationReport {
-                    valid: false,
-                    event_count: events.len(),
-                    head_hash: expected_prev,
-                    signer_pub_hex: default_pub_hex.to_string(),
-                    failure_reason: Some(format!("invalid ed25519_sig_hex at seq {}", ev.seq)),
-                };
-            }
-        };
-        let vk = match VerifyingKey::from_bytes(&pub_bytes) {
-            Ok(k) => k,
-            Err(e) => {
-                return ChainVerificationReport {
-                    valid: false,
-                    event_count: events.len(),
-                    head_hash: expected_prev,
-                    signer_pub_hex: default_pub_hex.to_string(),
-                    failure_reason: Some(format!("invalid verifying key at seq {}: {e}", ev.seq)),
-                };
-            }
-        };
-        let sig = Signature::from_bytes(&sig_bytes);
-        if vk.verify(ev.event_hash.as_bytes(), &sig).is_err() {
+        if let Err(err) = verify_triple_signature(
+            ev.event_hash.as_bytes(),
+            &ev.signatures,
+            &ev.signers,
+        ) {
             return ChainVerificationReport {
                 valid: false,
+                crypto_suite: SUITE.into(),
                 event_count: events.len(),
                 head_hash: expected_prev,
-                signer_pub_hex: default_pub_hex.to_string(),
-                failure_reason: Some(format!("Ed25519 signature invalid at seq {}", ev.seq)),
+                ed25519_pub_hex: default_ed_pub.into(),
+                failure_reason: Some(format!("triple PQC signature failure at seq {}: {err}", ev.seq)),
             };
         }
 
@@ -336,9 +299,10 @@ pub fn verify_events(events: &[ForensicEvent], default_pub_hex: &str) -> ChainVe
 
     ChainVerificationReport {
         valid: true,
+        crypto_suite: SUITE.into(),
         event_count: events.len(),
         head_hash: expected_prev,
-        signer_pub_hex: default_pub_hex.to_string(),
+        ed25519_pub_hex: default_ed_pub.into(),
         failure_reason: None,
     }
 }
@@ -378,7 +342,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn hash_chain_verifies_and_detects_tampering() {
+    fn hash_chain_verifies_triple_pqc_and_detects_tampering() {
         let ledger = ForensicLedger::in_memory(None);
         ledger
             .append(
@@ -403,13 +367,14 @@ mod tests {
 
         let report = ledger.verify_chain();
         assert!(report.valid);
+        assert!(report.crypto_suite.contains("FIPS204"));
+        assert!(report.crypto_suite.contains("FIPS205"));
         assert_eq!(report.event_count, 2);
 
-        // Tamper with an event and prove verification fails
         let mut events = ledger.recent(10);
         events.reverse();
         events[0].action_taken = "ALLOW".into();
-        let bad = verify_events(&events, &ledger.verifying_key_hex());
+        let bad = verify_events(&events, &ledger.public_keys().ed25519_pub_hex);
         assert!(!bad.valid);
         assert!(bad.failure_reason.unwrap().contains("tampered"));
     }

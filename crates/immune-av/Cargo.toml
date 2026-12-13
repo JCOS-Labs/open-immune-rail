@@ -8,9 +8,12 @@ license.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 hex.workspace = true
+immune-core = { path = "../immune-core" }
+notify.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tokio.workspace = true
 walkdir.workspace = true
 yara-x.workspace = true

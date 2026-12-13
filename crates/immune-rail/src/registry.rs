@@ -1,4 +1,4 @@
-//! Unified 14-tool registry powering CLI, localhost Axum REST (:8797), and MCP stdio (`open-immune-rail`).
+//! Unified 17-tool registry powering CLI, localhost Axum REST (:8797), and MCP stdio (`open-immune-rail`).
 
 use std::path::Path;
 use std::sync::Arc;
@@ -7,11 +7,12 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use immune_av::sockets::DEFAULT_SENSITIVE_PORTS;
 use immune_av::{
     FileBaseline, YaraAvEngine, audit_listening_sockets, create_baseline, verify_baseline,
 };
-use immune_av::sockets::DEFAULT_SENSITIVE_PORTS;
 use immune_core::{ImmuneState, QuarantineAction, Severity};
+use immune_intel::ThreatIntelClient;
 use immune_router::{InspectConfig, InspectEngine, RequestContext};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -25,24 +26,59 @@ pub struct ImmuneCommandRegistry {
     pub state: Arc<ImmuneState>,
     pub av: Arc<YaraAvEngine>,
     pub router: Arc<InspectEngine>,
+    pub intel: Arc<ThreatIntelClient>,
 }
 
 impl ImmuneCommandRegistry {
     pub fn new(state: Arc<ImmuneState>, av: Arc<YaraAvEngine>) -> Self {
         let router = Arc::new(InspectEngine::new(state.clone(), InspectConfig::default()));
-        Self { state, av, router }
+        let intel = Arc::new(ThreatIntelClient::new());
+        Self {
+            state,
+            av,
+            router,
+            intel,
+        }
     }
 
     pub fn descriptors(&self) -> Vec<ToolDescriptor> {
         vec![
             ToolDescriptor {
                 name: "immune.status".into(),
-                description: "Return live immune system status: active Blue/Green cell, YARA-X rule count, quarantined IPs, split-isolated routes, honey-tokens, and forensic ledger chain validity.".into(),
+                description: "Return live immune system status: active Blue/Green cell, real-time metrics, YARA-X rule count, quarantined IPs, dynamic antigens, split routes, honey-tokens, and Triple-PQC forensic chain validity.".into(),
                 input_schema: json!({"type": "object", "properties": {}}),
             },
             ToolDescriptor {
+                name: "immune.sync_intel".into(),
+                description: "Pull live zero-API-key threat feeds right now (CISA KEV, Spamhaus DROP, abuse.ch Feodo C2, SANS ISC DShield) and auto-synthesize dynamic runtime antigens & CIDR blocks.".into(),
+                input_schema: json!({"type": "object", "properties": {}}),
+            },
+            ToolDescriptor {
+                name: "immune.audit_deps".into(),
+                description: "Audit local Cargo.lock, package-lock.json, and requirements.txt under `root` live against Google OSV.dev (zero API key) and auto-synthesize HTTP antigens from matching advisories.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "required": ["root"],
+                    "properties": {"root": {"type": "string"}}
+                }),
+            },
+            ToolDescriptor {
+                name: "immune.upsert_antigen".into(),
+                description: "Inject a custom live HTTP runtime antigen pattern into `immune-router` with zero downtime or restart.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "required": ["id", "pattern"],
+                    "properties": {
+                        "id": {"type": "string"},
+                        "cve_or_ref": {"type": "string"},
+                        "pattern": {"type": "string"},
+                        "score": {"type": "integer"}
+                    }
+                }),
+            },
+            ToolDescriptor {
                 name: "immune.inspect_request".into(),
-                description: "Run <50 us inline RASP inspection on a request context (source_ip, method, path, query, user_agent, authorization, clean_lane_token, body_preview) and return zero-downtime routing verdict.".into(),
+                description: "Run <50 us inline RASP + zero-day velocity + live antigen inspection on a request context and return zero-downtime routing verdict.".into(),
                 input_schema: json!({
                     "type": "object",
                     "required": ["source_ip", "method", "path"],
@@ -97,18 +133,16 @@ impl ImmuneCommandRegistry {
             },
             ToolDescriptor {
                 name: "immune.baseline_verify".into(),
-                description: "Verify current filesystem state against a previously created FileBaseline JSON object to detect unauthorized .pth drops or code tampering.".into(),
+                description: "Verify current filesystem state against a previously created FileBaseline JSON object.".into(),
                 input_schema: json!({
                     "type": "object",
                     "required": ["baseline"],
-                    "properties": {
-                        "baseline": {"type": "object"}
-                    }
+                    "properties": {"baseline": {"type": "object"}}
                 }),
             },
             ToolDescriptor {
                 name: "immune.audit_sockets".into(),
-                description: "Audit live host listening TCP sockets and flag sensitive ports (Redis 6379, Vite 5173, Postgres 5432, LLM 8081/11434) bound to wildcard 0.0.0.0 or ::.".into(),
+                description: "Audit live host listening TCP sockets and flag sensitive ports bound to wildcard 0.0.0.0 or ::.".into(),
                 input_schema: json!({"type": "object", "properties": {}}),
             },
             ToolDescriptor {
@@ -158,7 +192,7 @@ impl ImmuneCommandRegistry {
             },
             ToolDescriptor {
                 name: "immune.failover_cell".into(),
-                description: "Atomically switch the active clean production cell between BLUE and GREEN (<1 ms cutover) for zero-downtime wall-off & rebirth.".into(),
+                description: "Atomically switch the active clean production cell between BLUE and GREEN (<1 ms cutover).".into(),
                 input_schema: json!({
                     "type": "object",
                     "required": ["reason"],
@@ -179,7 +213,7 @@ impl ImmuneCommandRegistry {
             },
             ToolDescriptor {
                 name: "immune.verify_chain".into(),
-                description: "Cryptographically verify every SHA-256 hash link and Ed25519 signature in the append-only forensic ledger.".into(),
+                description: "Cryptographically verify every SHA-256 hash link and Triple-PQC signature (Ed25519 + ML-DSA-65 FIPS 204 + SLH-DSA-SHA2-128f FIPS 205) in the forensic ledger.".into(),
                 input_schema: json!({"type": "object", "properties": {}}),
             },
         ]
@@ -191,13 +225,60 @@ impl ImmuneCommandRegistry {
                 let chain = self.state.ledger.verify_chain();
                 Ok(json!({
                     "active_cell": self.state.active_cell(),
+                    "metrics": self.state.metrics_snapshot(),
                     "yara_rule_count": self.av.rule_count(),
                     "quarantined_ips": self.state.list_quarantined_ips(),
+                    "dynamic_antigens": self.state.list_dynamic_antigens(),
                     "split_routes": self.state.list_split_routes(),
                     "honeytokens_active": self.state.list_honeytokens().len(),
                     "forensic_chain": chain,
-                    "recent_events": self.state.ledger.recent(10),
+                    "recent_events": self.state.ledger.recent(15),
                 }))
+            }
+            "immune.sync_intel" => {
+                let intel = self.intel.clone();
+                let state = self.state.clone();
+                let report = run_async_blocking(async move {
+                    intel.sync_all_live_feeds(&state).await
+                })?;
+                Ok(serde_json::to_value(report)?)
+            }
+            "immune.audit_deps" => {
+                let root = args
+                    .get("root")
+                    .and_then(Value::as_str)
+                    .context("missing required string 'root'")?
+                    .to_string();
+                let intel = self.intel.clone();
+                let state = self.state.clone();
+                let report = run_async_blocking(async move {
+                    intel
+                        .audit_dependencies_live(Path::new(&root), Some(&state))
+                        .await
+                })??;
+                Ok(serde_json::to_value(report)?)
+            }
+            "immune.upsert_antigen" => {
+                let id = args
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .context("missing required string 'id'")?;
+                let pattern = args
+                    .get("pattern")
+                    .and_then(Value::as_str)
+                    .context("missing required string 'pattern'")?;
+                let cve = args
+                    .get("cve_or_ref")
+                    .and_then(Value::as_str)
+                    .unwrap_or("operator_custom");
+                let score = args
+                    .get("score")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(95) as u32;
+                let inserted = self
+                    .state
+                    .upsert_antigen(id, "operator", cve, pattern, score);
+                Ok(json!({ "id": id, "inserted": inserted, "pattern": pattern }))
             }
             "immune.inspect_request" => {
                 let req: RequestContext =
@@ -383,5 +464,20 @@ impl ImmuneCommandRegistry {
             }
             other => bail!("unknown tool: {other}"),
         }
+    }
+}
+
+fn run_async_blocking<F, T>(fut: F) -> Result<T>
+where
+    F: std::future::Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        std::thread::spawn(move || handle.block_on(fut))
+            .join()
+            .map_err(|_| anyhow::anyhow!("async bridge thread panicked"))
+    } else {
+        let rt = tokio::runtime::Runtime::new()?;
+        Ok(rt.block_on(fut))
     }
 }

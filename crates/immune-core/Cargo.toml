@@ -6,9 +6,12 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+base64.workspace = true
 chrono.workspace = true
 dashmap.workspace = true
 ed25519-dalek.workspace = true
+fips204.workspace = true
+fips205.workspace = true
 hex.workspace = true
 hmac.workspace = true
 ipnet.workspace = true

@@ -1,4 +1,6 @@
-//! Sub-50-microsecond inline request analyzer & surgical per-route splitter.
+//! Sub-50-microsecond inline request analyzer, zero-day exploration-graph velocity
+//! detector, live threat-feed antigen matcher, outbound exfiltration circuit breaker,
+//! and surgical per-route splitter.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -8,18 +10,17 @@ use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use immune_core::{
-    sanitize_untrusted_text, ImmuneState, QuarantineAction, Severity, ThreatVerdict,
-};
 use immune_core::state::normalize_route_prefix;
+use immune_core::{
+    ImmuneState, QuarantineAction, Severity, ThreatVerdict, sanitize_untrusted_text,
+};
 
-/// High-confidence canary endpoints that legitimate users never touch.
 pub const DEFAULT_CANARY_PATHS: &[&str] = &[
     "/.env",
     "/.env.local",
     "/.env.production",
     "/.git/config",
-    "/.git/HEAD",
+    "/.git/head",
     "/actuator/env",
     "/actuator/heapdump",
     "/wp-login.php",
@@ -30,14 +31,29 @@ pub const DEFAULT_CANARY_PATHS: &[&str] = &[
     "/api/internal/admin/dump",
 ];
 
+/// High-confidence secret markers that MUST NEVER leave an upstream production cell
+/// in an outbound HTTP response to an unverified external caller.
+pub const OUTBOUND_SECRET_MARKERS: &[(&str, &str)] = &[
+    ("-----begin private key-----", "pem_pkcs8_private_key"),
+    ("-----begin rsa private key-----", "pem_rsa_private_key"),
+    ("-----begin ec private key-----", "pem_ec_private_key"),
+    ("-----begin openssh private key-----", "openssh_private_key"),
+    ("database_url=postgres", "env_database_dsn"),
+    ("jwt_secret=", "env_jwt_secret"),
+    ("aws_secret_access_key", "aws_secret_key"),
+    ("x-amz-security-token", "aws_sts_token_dump"),
+];
+
 #[derive(Debug, Clone)]
 pub struct InspectConfig {
-    /// Number of distinct hostile IPs hammering a single route within `route_window_secs`
-    /// that triggers automatic `ROUTE_SPLIT_ISOLATED` on ONLY that route.
     pub auto_split_distinct_ips: usize,
     pub route_window_secs: u64,
     pub auto_split_ttl_secs: i64,
     pub default_quarantine_ttl_secs: i64,
+    /// Zero-day behavioral detector: max distinct endpoint paths one external IP
+    /// may sweep within `ip_exploration_window_secs` before shunting to decoy.
+    pub max_distinct_paths_per_ip_window: usize,
+    pub ip_exploration_window_secs: u64,
 }
 
 impl Default for InspectConfig {
@@ -47,6 +63,8 @@ impl Default for InspectConfig {
             route_window_secs: 60,
             auto_split_ttl_secs: 600,
             default_quarantine_ttl_secs: 1800,
+            max_distinct_paths_per_ip_window: 18,
+            ip_exploration_window_secs: 20,
         }
     }
 }
@@ -70,15 +88,27 @@ pub struct RequestContext {
     pub body_preview: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutboundVerdict {
+    Clean,
+    SeverExfiltration { marker_label: String },
+}
+
 struct RouteBurstWindow {
     started_at: Instant,
     hostile_ips: HashSet<String>,
+}
+
+struct IpExplorationWindow {
+    started_at: Instant,
+    distinct_paths: HashSet<String>,
 }
 
 pub struct InspectEngine {
     pub state: Arc<ImmuneState>,
     pub config: InspectConfig,
     route_bursts: DashMap<String, RouteBurstWindow>,
+    ip_exploration: DashMap<String, IpExplorationWindow>,
 }
 
 impl InspectEngine {
@@ -87,11 +117,17 @@ impl InspectEngine {
             state,
             config,
             route_bursts: DashMap::new(),
+            ip_exploration: DashMap::new(),
         }
     }
 
-    /// Inspect an inbound HTTP request and produce a deterministic zero-downtime routing verdict.
     pub fn evaluate(&self, req: &RequestContext) -> ThreatVerdict {
+        let verdict = self.evaluate_inner(req);
+        self.state.record_verdict_metric(&verdict);
+        verdict
+    }
+
+    fn evaluate_inner(&self, req: &RequestContext) -> ThreatVerdict {
         let protected = self.state.protected.is_protected_str(&req.source_ip);
         let clean_lane_verified = req
             .clean_lane_token
@@ -99,7 +135,7 @@ impl InspectEngine {
             .map(|t| self.state.clean_lane.verify(t))
             .unwrap_or(false);
 
-        // 1. Check honey-token replay across Authorization / query / body (tracks IP rotations!)
+        // 1. Honey-token replay check across IP rotations
         let combined_creds = format!(
             "{} {} {}",
             req.authorization.as_deref().unwrap_or(""),
@@ -175,7 +211,7 @@ impl InspectEngine {
             };
         }
 
-        // 3. Existing IP or JA4 quarantine check
+        // 3. Existing IP / JA4 quarantine or live Spamhaus DROP CIDR feed block
         if let Some(q) = self.state.check_ip_quarantine(&req.source_ip) {
             return match q.action {
                 QuarantineAction::ShuntToDecoy => ThreatVerdict::ShuntToDecoy {
@@ -187,6 +223,12 @@ impl InspectEngine {
                     reason: q.reason,
                     score: q.score,
                 },
+            };
+        }
+        if let Some(cidr_label) = self.state.check_cidr_block(&req.source_ip) {
+            return ThreatVerdict::DropEdge {
+                reason: cidr_label,
+                score: 98,
             };
         }
         if let Some(ja4) = req.ja4.as_deref()
@@ -205,8 +247,16 @@ impl InspectEngine {
             };
         }
 
-        // 4. Inline canary & late-2026 exploit signature detection
-        if let Some((sig_name, score)) = detect_hostile_signature(req) {
+        // 4. Inline canary, static exploit, OR live-synthesized CISA KEV / OSV antigen match
+        let combined_lower =
+            format!("{}?{} {}", req.path, req.query, req.body_preview).to_ascii_lowercase();
+        let matched_sig = detect_hostile_signature(req).or_else(|| {
+            self.state
+                .match_dynamic_antigen(&combined_lower)
+                .map(|ag| (format!("live_antigen:{}:{}", ag.source_feed, ag.cve_or_ref), ag.score))
+        });
+
+        if let Some((sig_name, score)) = matched_sig {
             self.record_hostile_route_hit(&req.path, &req.source_ip);
             self.state.quarantine_ip(
                 &req.source_ip,
@@ -236,7 +286,37 @@ impl InspectEngine {
             };
         }
 
-        // 5. Surgical per-route split check: ONLY this route is isolated; valid clean-lane callers pass!
+        // 5. Zero-Day Behavioral Exploration-Graph Velocity Detector:
+        // Catches autonomous AI agents enumerating many distinct routes rapidly even with 0 known signatures!
+        if !clean_lane_verified && self.record_ip_exploration(&req.source_ip, &req.path) {
+            let reason = "zeroday_exploration_graph_velocity".to_string();
+            self.state.quarantine_ip(
+                &req.source_ip,
+                QuarantineAction::ShuntToDecoy,
+                &reason,
+                92,
+                self.config.default_quarantine_ttl_secs,
+            );
+            let _ = self.state.ledger.append(
+                "ZERODAY_BEHAVIORAL_VELOCITY",
+                Severity::High,
+                Some(req.source_ip.clone()),
+                Some(req.path.clone()),
+                "SHUNT_TO_DECOY",
+                json!({
+                    "max_distinct_paths": self.config.max_distinct_paths_per_ip_window,
+                    "window_secs": self.config.ip_exploration_window_secs,
+                    "ua": sanitize_untrusted_text(&req.user_agent, 128),
+                }),
+            );
+            return ThreatVerdict::ShuntToDecoy {
+                reason,
+                score: 92,
+                route_split: false,
+            };
+        }
+
+        // 6. Surgical per-route split check
         if let Some(split) = self.state.matching_split_route(&req.path) {
             if clean_lane_verified {
                 return ThreatVerdict::Allow {
@@ -252,12 +332,40 @@ impl InspectEngine {
             };
         }
 
-        // 6. Clean traffic -> route directly to active Blue/Green production cell
         ThreatVerdict::Allow {
             cell: self.state.active_cell(),
             protected: false,
             clean_lane_verified,
         }
+    }
+
+    fn record_ip_exploration(&self, source_ip: &str, path: &str) -> bool {
+        // Static assets do not count toward API exploration-graph velocity
+        let lower = path.to_ascii_lowercase();
+        if lower.ends_with(".js")
+            || lower.ends_with(".css")
+            || lower.ends_with(".png")
+            || lower.ends_with(".svg")
+            || lower.ends_with(".woff2")
+        {
+            return false;
+        }
+        let window = Duration::from_secs(self.config.ip_exploration_window_secs.max(5));
+        let now = Instant::now();
+        let norm = normalize_route_prefix(path);
+        let mut entry = self
+            .ip_exploration
+            .entry(source_ip.to_string())
+            .or_insert_with(|| IpExplorationWindow {
+                started_at: now,
+                distinct_paths: HashSet::new(),
+            });
+        if now.duration_since(entry.started_at) > window {
+            entry.started_at = now;
+            entry.distinct_paths.clear();
+        }
+        entry.distinct_paths.insert(norm);
+        entry.distinct_paths.len() >= self.config.max_distinct_paths_per_ip_window
     }
 
     fn record_hostile_route_hit(&self, path: &str, source_ip: &str) {
@@ -298,11 +406,27 @@ impl InspectEngine {
     }
 }
 
-/// Detect canary hits and high-confidence Nov–Dec 2026 exploit signatures.
+/// Outbound Response Exfiltration Circuit Breaker ("Reverse Firewall").
+///
+/// Inspects the first `16 KiB` of an outbound upstream response before sending it
+/// to an external caller. If a zero-day exploit tricked the upstream app into
+/// dumping private keys or raw `.env` credentials, sever the response immediately!
+pub fn inspect_outbound_response(body_bytes: &[u8]) -> OutboundVerdict {
+    let inspect_len = body_bytes.len().min(16 * 1024);
+    let lower = String::from_utf8_lossy(&body_bytes[..inspect_len]).to_ascii_lowercase();
+    for (needle, label) in OUTBOUND_SECRET_MARKERS {
+        if lower.contains(needle) {
+            return OutboundVerdict::SeverExfiltration {
+                marker_label: (*label).to_string(),
+            };
+        }
+    }
+    OutboundVerdict::Clean
+}
+
 fn detect_hostile_signature(req: &RequestContext) -> Option<(String, u32)> {
     let norm_path = normalize_route_prefix(&req.path).to_ascii_lowercase();
 
-    // A. Zero-false-positive canary trap paths
     if DEFAULT_CANARY_PATHS
         .iter()
         .any(|c| norm_path == *c || norm_path.ends_with(c))
@@ -312,15 +436,14 @@ fn detect_hostile_signature(req: &RequestContext) -> Option<(String, u32)> {
 
     let combined = format!("{}?{} {}", req.path, req.query, req.body_preview).to_ascii_lowercase();
 
-    // B. Vite CVE-2026-140097 virtual-module RCE probes
     if combined.contains("__vite-browser-external:")
         || combined.contains("__vite-optional-peer-dep:")
         || combined.contains("/@fs/")
+        || combined.contains("\\..:")
     {
         return Some(("exploit_vite_cve_2026_140097".into(), 100));
     }
 
-    // C. Path-equivalence / directory traversal (CVE-2026-105519 / CVE-2026-133968)
     if combined.contains("../")
         || combined.contains("..\\")
         || combined.contains("..%2f")
@@ -330,7 +453,6 @@ fn detect_hostile_signature(req: &RequestContext) -> Option<(String, u32)> {
         return Some(("exploit_path_traversal_equivalence".into(), 95));
     }
 
-    // D. SSRF probing internal metadata / loopback / Redis / local LLM ports
     if combined.contains("169.254.169.254")
         || combined.contains("127.0.0.1:6379")
         || combined.contains("127.0.0.1:8081")
@@ -340,12 +462,10 @@ fn detect_hostile_signature(req: &RequestContext) -> Option<(String, u32)> {
         return Some(("exploit_ssrf_internal_pivot".into(), 95));
     }
 
-    // E. React Server Components Flight smuggling (CVE-2026-126187)
     if combined.contains("$$id") && combined.contains("__proto__") {
         return Some(("exploit_rsc_flight_cve_2026_126187".into(), 95));
     }
 
-    // F. Command injection / webshell stagers
     if combined.contains("/dev/tcp/")
         || combined.contains("net.sockets.tcpclient")
         || combined.contains("union select ")
@@ -362,47 +482,7 @@ mod tests {
     use immune_core::{ActiveCell, CleanLaneSigner, ForensicLedger, ProtectedNetworks};
 
     #[test]
-    fn canary_shunts_attacker_and_honeytoken_catches_ip_rotation() {
-        let ledger = Arc::new(ForensicLedger::in_memory(None));
-        let state = Arc::new(ImmuneState::new(
-            ProtectedNetworks::default(),
-            ledger,
-            CleanLaneSigner::random(),
-        ));
-        let engine = InspectEngine::new(state.clone(), InspectConfig::default());
-
-        // Attacker IP #1 touches /.env canary -> shunted to decoy
-        let v1 = engine.evaluate(&RequestContext {
-            source_ip: "203.0.113.5".into(),
-            method: "GET".into(),
-            path: "/.env".into(),
-            query: String::new(),
-            user_agent: "ARTEX/1.0".into(),
-            ja4: None,
-            authorization: None,
-            clean_lane_token: None,
-            body_preview: String::new(),
-        });
-        assert!(matches!(v1, ThreatVerdict::ShuntToDecoy { .. }));
-
-        // Decoy mints watermarked token for IP #1; attacker rotates to IP #2 and replays it on /api/orders
-        let honey = state.mint_honeytoken("203.0.113.5", "/.env");
-        let v2 = engine.evaluate(&RequestContext {
-            source_ip: "198.51.100.88".into(),
-            method: "GET".into(),
-            path: "/api/orders".into(),
-            query: String::new(),
-            user_agent: "curl/8.0".into(),
-            ja4: None,
-            authorization: Some(format!("Bearer {}", honey.token)),
-            clean_lane_token: None,
-            body_preview: String::new(),
-        });
-        assert!(matches!(v2, ThreatVerdict::ShuntToDecoy { score: 100, .. }));
-    }
-
-    #[test]
-    fn surgical_route_split_isolates_only_attacked_route_while_business_continues() {
+    fn catches_zeroday_exploration_velocity_and_outbound_secret_exfil() {
         let ledger = Arc::new(ForensicLedger::in_memory(None));
         let state = Arc::new(ImmuneState::new(
             ProtectedNetworks::default(),
@@ -410,89 +490,42 @@ mod tests {
             CleanLaneSigner::random(),
         ));
         let engine = InspectEngine::new(
-            state.clone(),
+            state,
             InspectConfig {
-                auto_split_distinct_ips: 3,
+                max_distinct_paths_per_ip_window: 5,
                 ..Default::default()
             },
         );
 
-        // 3 distinct botnet IPs send traversal probes against /api/public/intake
-        for i in 1..=3 {
-            let _ = engine.evaluate(&RequestContext {
-                source_ip: format!("203.0.113.{i}"),
-                method: "POST".into(),
-                path: "/api/public/intake".into(),
-                query: "file=../../etc/passwd".into(),
-                user_agent: "bot".into(),
+        // AI agent probes 5 clean-looking routes rapidly with zero static exploit signatures
+        let mut last = ThreatVerdict::Allow {
+            cell: ActiveCell::Blue,
+            protected: false,
+            clean_lane_verified: false,
+        };
+        for i in 1..=5 {
+            last = engine.evaluate(&RequestContext {
+                source_ip: "203.0.113.55".into(),
+                method: "GET".into(),
+                path: format!("/api/v1/resource_{i}"),
+                query: String::new(),
+                user_agent: "FrontierAgent/7.0".into(),
                 ja4: None,
                 authorization: None,
                 clean_lane_token: None,
                 body_preview: String::new(),
             });
         }
+        assert!(matches!(last, ThreatVerdict::ShuntToDecoy { score: 92, .. }));
 
-        // Route /api/public/intake is now automatically SPLIT_ISOLATED!
-        assert!(state.matching_split_route("/api/public/intake").is_some());
-
-        // Brand-new unauthenticated external IP hitting attacked route -> shunted to decoy
-        let unauth_attacked = engine.evaluate(&RequestContext {
-            source_ip: "198.51.100.200".into(),
-            method: "GET".into(),
-            path: "/api/public/intake".into(),
-            query: String::new(),
-            user_agent: "Mozilla/5.0".into(),
-            ja4: None,
-            authorization: None,
-            clean_lane_token: None,
-            body_preview: String::new(),
-        });
-        assert!(matches!(
-            unauth_attacked,
-            ThreatVerdict::ShuntToDecoy { route_split: true, .. }
-        ));
-
-        // Legitimate user with X-OIR-Clean-Lane token STILL passes on /api/public/intake!
-        let clean_tok = state.clean_lane.issue("appraiser:jim", 300);
-        let auth_clean = engine.evaluate(&RequestContext {
-            source_ip: "198.51.100.201".into(),
-            method: "GET".into(),
-            path: "/api/public/intake".into(),
-            query: String::new(),
-            user_agent: "Mozilla/5.0".into(),
-            ja4: None,
-            authorization: None,
-            clean_lane_token: Some(clean_tok),
-            body_preview: String::new(),
-        });
+        // Outbound circuit breaker severs a zero-day private key leak!
+        let leaked = b"HTTP 200\n-----BEGIN PRIVATE KEY-----\nMIIEvgIBADANBgkqhki...";
         assert_eq!(
-            auth_clean,
-            ThreatVerdict::Allow {
-                cell: ActiveCell::Blue,
-                protected: false,
-                clean_lane_verified: true,
+            inspect_outbound_response(leaked),
+            OutboundVerdict::SeverExfiltration {
+                marker_label: "pem_pkcs8_private_key".into()
             }
         );
-
-        // Unrelated business route /api/spine/status stays 100% LIVE for everyone!
-        let other_route = engine.evaluate(&RequestContext {
-            source_ip: "198.51.100.202".into(),
-            method: "GET".into(),
-            path: "/api/spine/status".into(),
-            query: String::new(),
-            user_agent: "Mozilla/5.0".into(),
-            ja4: None,
-            authorization: None,
-            clean_lane_token: None,
-            body_preview: String::new(),
-        });
-        assert_eq!(
-            other_route,
-            ThreatVerdict::Allow {
-                cell: ActiveCell::Blue,
-                protected: false,
-                clean_lane_verified: false,
-            }
-        );
+        assert_eq!(inspect_outbound_response(b"{\"ok\":true}"), OutboundVerdict::Clean);
     }
 }

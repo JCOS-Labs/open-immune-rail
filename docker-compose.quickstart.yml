@@ -1,0 +1,75 @@
+# 60-Second Turnkey Zero-Downtime Deployment (`docker compose -f docker-compose.quickstart.yml up --build`)
+#
+# Architecture:
+#   Internet -> immune-proxy (:8080)
+#                 ├── Clean traffic        -> app-blue / app-green (clean_prod_net)
+#                 └── Hostile / Split Lane -> immune-decoy (air-gapped immune_quarantine_net, internal: true)
+
+services:
+  immune-proxy:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.decoy
+    command:
+      - "proxy"
+      - "--listen"
+      - "0.0.0.0:8080"
+      - "--control-bind"
+      - "127.0.0.1:8797"
+      - "--blue"
+      - "http://app-blue:5678"
+      - "--green"
+      - "http://app-green:5678"
+      - "--decoy"
+      - "http://immune-decoy:8799"
+      - "--auto-sync-intel-secs"
+      - "1800"
+    ports:
+      - "8080:8080"
+    networks:
+      - clean_prod_net
+      - immune_quarantine_net
+    depends_on:
+      - app-blue
+      - app-green
+      - immune-decoy
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+
+  immune-decoy:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.decoy
+    command: ["decoy", "--listen", "0.0.0.0:8799", "--max-tarpit-slots", "8", "--tarpit-delay-ms", "1200"]
+    networks:
+      - immune_quarantine_net
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 128M
+
+  app-blue:
+    image: hashicorp/http-echo:1.0
+    command: ["-text={\"status\":\"ok\",\"cell\":\"BLUE\"}"]
+    networks:
+      - clean_prod_net
+
+  app-green:
+    image: hashicorp/http-echo:1.0
+    command: ["-text={\"status\":\"ok\",\"cell\":\"GREEN\"}"]
+    networks:
+      - clean_prod_net
+
+networks:
+  clean_prod_net:
+    driver: bridge
+  immune_quarantine_net:
+    driver: bridge
+    internal: true # STRICT AIR-GAP: Zero internet egress, zero access to clean_prod_net!
