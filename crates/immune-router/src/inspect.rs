@@ -143,10 +143,7 @@ impl InspectEngine {
             req.body_preview
         );
         if let Some(honey) = self.state.detect_honeytoken_replay(&combined_creds) {
-            let reason = format!(
-                "honeytoken_replay_from_original_ip:{}",
-                honey.issued_to_ip
-            );
+            let reason = format!("honeytoken_replay_from_original_ip:{}", honey.issued_to_ip);
             let _ = self.state.ledger.append(
                 "HONEYTOKEN_REPLAY",
                 Severity::Critical,
@@ -251,9 +248,12 @@ impl InspectEngine {
         let combined_lower =
             format!("{}?{} {}", req.path, req.query, req.body_preview).to_ascii_lowercase();
         let matched_sig = detect_hostile_signature(req).or_else(|| {
-            self.state
-                .match_dynamic_antigen(&combined_lower)
-                .map(|ag| (format!("live_antigen:{}:{}", ag.source_feed, ag.cve_or_ref), ag.score))
+            self.state.match_dynamic_antigen(&combined_lower).map(|ag| {
+                (
+                    format!("live_antigen:{}:{}", ag.source_feed, ag.cve_or_ref),
+                    ag.score,
+                )
+            })
         });
 
         if let Some((sig_name, score)) = matched_sig {
@@ -352,7 +352,7 @@ impl InspectEngine {
         }
         let window = Duration::from_secs(self.config.ip_exploration_window_secs.max(5));
         let now = Instant::now();
-        let norm = normalize_route_prefix(path);
+        let norm = operation_shape(path);
         let mut entry = self
             .ip_exploration
             .entry(source_ip.to_string())
@@ -408,20 +408,61 @@ impl InspectEngine {
 
 /// Outbound Response Exfiltration Circuit Breaker ("Reverse Firewall").
 ///
-/// Inspects the first `16 KiB` of an outbound upstream response before sending it
-/// to an external caller. If a zero-day exploit tricked the upstream app into
-/// dumping private keys or raw `.env` credentials, sever the response immediately!
+/// Inspect a complete bounded identity-encoded body. This is a marker
+/// check, not a guarantee against unknown or encoded secrets.
 pub fn inspect_outbound_response(body_bytes: &[u8]) -> OutboundVerdict {
-    let inspect_len = body_bytes.len().min(16 * 1024);
-    let lower = String::from_utf8_lossy(&body_bytes[..inspect_len]).to_ascii_lowercase();
-    for (needle, label) in OUTBOUND_SECRET_MARKERS {
-        if lower.contains(needle) {
-            return OutboundVerdict::SeverExfiltration {
-                marker_label: (*label).to_string(),
-            };
-        }
+    static MARKERS: std::sync::OnceLock<aho_corasick::AhoCorasick> = std::sync::OnceLock::new();
+    let matcher = MARKERS.get_or_init(|| {
+        aho_corasick::AhoCorasickBuilder::new()
+            .ascii_case_insensitive(true)
+            .build(OUTBOUND_SECRET_MARKERS.iter().map(|m| m.0))
+            .expect("static markers")
+    });
+    if let Some(found) = matcher.find(body_bytes) {
+        return OutboundVerdict::SeverExfiltration {
+            marker_label: OUTBOUND_SECRET_MARKERS[found.pattern().as_usize()].1.into(),
+        };
     }
     OutboundVerdict::Clean
+}
+
+/// Group individual records only for measuring operation diversity. Leave
+/// routing, authorization, per-request checks and the origin path untouched.
+fn operation_shape(path: &str) -> String {
+    fn is_record_id(s: &str) -> bool {
+        if s.is_empty() {
+            return false;
+        }
+        if s.bytes().all(|b| b.is_ascii_digit()) {
+            return true;
+        }
+        s.len() == 36
+            && s.bytes().enumerate().all(|(i, b)| {
+                if matches!(i, 8 | 13 | 18 | 23) {
+                    b == b'-'
+                } else {
+                    b.is_ascii_hexdigit()
+                }
+            })
+    }
+    let normalized = normalize_route_prefix(path);
+    let mut shape = String::with_capacity(normalized.len());
+    for part in normalized.split('/').skip(1) {
+        shape.push('/');
+        let (stem, suffix) = part.split_once('.').unwrap_or((part, ""));
+        if is_record_id(part) {
+            shape.push_str("{id}");
+        } else if is_record_id(stem)
+            && !suffix.is_empty()
+            && suffix.bytes().all(|c| c.is_ascii_alphanumeric())
+        {
+            shape.push_str("{id}.");
+            shape.push_str(suffix);
+        } else {
+            shape.push_str(part);
+        }
+    }
+    shape
 }
 
 fn detect_hostile_signature(req: &RequestContext) -> Option<(String, u32)> {
@@ -482,6 +523,47 @@ mod tests {
     use immune_core::{ActiveCell, CleanLaneSigner, ForensicLedger, ProtectedNetworks};
 
     #[test]
+    fn opening_a_gallery_does_not_quarantine_the_next_customer_on_that_network() {
+        let state = Arc::new(ImmuneState::new(
+            ProtectedNetworks::default(),
+            Arc::new(ForensicLedger::in_memory(None)),
+            CleanLaneSigner::random(),
+        ));
+        let engine = InspectEngine::new(state.clone(), InspectConfig::default());
+        let mut req = RequestContext {
+            source_ip: "192.0.2.44".into(),
+            method: "GET".into(),
+            path: String::new(),
+            query: String::new(),
+            user_agent: "Synthetic gallery".into(),
+            ja4: None,
+            authorization: None,
+            clean_lane_token: None,
+            body_preview: String::new(),
+        };
+        for i in 1..=24 {
+            for path in [
+                format!("/work/321/images/{i}"),
+                format!("/work/321/images/01234567-89ab-4def-8000-{i:012x}.jpg"),
+            ] {
+                req.path = path;
+                assert!(matches!(engine.evaluate(&req), ThreatVerdict::Allow { .. }));
+            }
+        }
+        req.path = "/work/321/summary".into();
+        assert!(matches!(engine.evaluate(&req), ThreatVerdict::Allow { .. }));
+        assert!(state.check_ip_quarantine(&req.source_ip).is_none());
+        // The operation grouping never merges the actual isolation scopes.
+        state.split_route("/work/321", "synthetic", 60);
+        assert!(matches!(
+            engine.evaluate(&req),
+            ThreatVerdict::ShuntToDecoy { .. }
+        ));
+        req.path = "/work/322/summary".into();
+        assert!(matches!(engine.evaluate(&req), ThreatVerdict::Allow { .. }));
+    }
+
+    #[test]
     fn catches_zeroday_exploration_velocity_and_outbound_secret_exfil() {
         let ledger = Arc::new(ForensicLedger::in_memory(None));
         let state = Arc::new(ImmuneState::new(
@@ -516,7 +598,10 @@ mod tests {
                 body_preview: String::new(),
             });
         }
-        assert!(matches!(last, ThreatVerdict::ShuntToDecoy { score: 92, .. }));
+        assert!(matches!(
+            last,
+            ThreatVerdict::ShuntToDecoy { score: 92, .. }
+        ));
 
         // Outbound circuit breaker severs a zero-day private key leak!
         let leaked = b"HTTP 200\n-----BEGIN PRIVATE KEY-----\nMIIEvgIBADANBgkqhki...";
@@ -526,6 +611,9 @@ mod tests {
                 marker_label: "pem_pkcs8_private_key".into()
             }
         );
-        assert_eq!(inspect_outbound_response(b"{\"ok\":true}"), OutboundVerdict::Clean);
+        assert_eq!(
+            inspect_outbound_response(b"{\"ok\":true}"),
+            OutboundVerdict::Clean
+        );
     }
 }

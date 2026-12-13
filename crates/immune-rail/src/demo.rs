@@ -2,7 +2,7 @@
 //!
 //! Spins up real localhost `Blue`, `Green`, `Decoy`, and `Immune Proxy` servers on
 //! ephemeral TCP ports and executes 7 live HTTP attack & continuity stages over real
-//! sockets, proving 100% zero downtime and Triple-PQC forensic chain integrity.
+//! sockets, checking example responses and triple-signature chain integrity.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -19,13 +19,19 @@ use immune_router::{InspectConfig, InspectEngine, ProxyUpstreams, build_immune_p
 
 pub async fn run_live_demo() -> Result<Value> {
     println!("=========================================================================");
-    println!("  open-immune-rail v1.0.0 — LIVE ZERO-DOWNTIME CYBER IMMUNE SIMULATION");
+    println!("  open-immune-rail v1.0.0 — LOCAL DEFENSE AND RECOVERY CHECK");
     println!("=========================================================================");
 
-    // 1. Boot mock Blue & Green production cells + air-gapped Decoy + Immune Proxy
+    // 1. Boot mock Blue & Green production cells + separate loopback Decoy + Immune Proxy
     let blue_app = Router::new()
-        .route("/api/orders", get(|| async { Json(json!({"cell": "BLUE", "orders": [101, 102]})) }))
-        .route("/api/public/intake", get(|| async { Json(json!({"cell": "BLUE", "intake": "open"})) }))
+        .route(
+            "/api/orders",
+            get(|| async { Json(json!({"cell": "BLUE", "orders": [101, 102]})) }),
+        )
+        .route(
+            "/api/public/intake",
+            get(|| async { Json(json!({"cell": "BLUE", "intake": "open"})) }),
+        )
         .route(
             "/api/zeroday/leak",
             get(|| async {
@@ -35,8 +41,14 @@ pub async fn run_live_demo() -> Result<Value> {
         .fallback(get(|| async { Json(json!({"cell": "BLUE", "ok": true})) }));
 
     let green_app = Router::new()
-        .route("/api/orders", get(|| async { Json(json!({"cell": "GREEN", "orders": [101, 102]})) }))
-        .route("/api/public/intake", get(|| async { Json(json!({"cell": "GREEN", "intake": "open"})) }))
+        .route(
+            "/api/orders",
+            get(|| async { Json(json!({"cell": "GREEN", "orders": [101, 102]})) }),
+        )
+        .route(
+            "/api/public/intake",
+            get(|| async { Json(json!({"cell": "GREEN", "intake": "open"})) }),
+        )
         .fallback(get(|| async { Json(json!({"cell": "GREEN", "ok": true})) }));
 
     let blue_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -58,8 +70,13 @@ pub async fn run_live_demo() -> Result<Value> {
         CleanLaneSigner::random(),
     ));
 
+    // Exercise a separate registry like the two-container installation.
     let decoy_router = build_decoy_router(
-        state.clone(),
+        Arc::new(ImmuneState::new(
+            ProtectedNetworks::default(),
+            Arc::new(ForensicLedger::in_memory(None)),
+            CleanLaneSigner::random(),
+        )),
         DecoyConfig {
             max_tarpit_slots: 8,
             tarpit_delay_ms: 10,
@@ -90,6 +107,8 @@ pub async fn run_live_demo() -> Result<Value> {
             green_url: format!("http://{green_addr}"),
             decoy_url: format!("http://{decoy_addr}"),
             trust_forwarded_for: true,
+            observe_only: false,
+            standby_health_path: Some("/health".into()),
         },
     );
     let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -103,7 +122,7 @@ pub async fn run_live_demo() -> Result<Value> {
     });
 
     let base = format!("http://{proxy_addr}");
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder().no_proxy().build()?;
 
     // STAGE 1: Clean baseline customer traffic
     let r1 = client
@@ -117,7 +136,10 @@ pub async fn run_live_demo() -> Result<Value> {
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    ensure!(lane1 == "CLEAN_BLUE", "Stage 1 expected CLEAN_BLUE, got {lane1}");
+    ensure!(
+        lane1 == "CLEAN_BLUE",
+        "Stage 1 expected CLEAN_BLUE, got {lane1}"
+    );
     println!("[PASS] Stage 1 (Baseline Continuity): Legitimate customer -> {lane1}");
 
     // STAGE 2: ARTEX Canary Probe (/.env) -> Shunted to Cognitive Mirage Decoy + Watermarked Honey-Token
@@ -134,16 +156,22 @@ pub async fn run_live_demo() -> Result<Value> {
         .unwrap_or("")
         .to_string();
     let body2 = r2.text().await?;
-    ensure!(lane2 == "DECOY_QUARANTINE", "Stage 2 expected DECOY_QUARANTINE");
+    ensure!(
+        lane2 == "DECOY_QUARANTINE",
+        "Stage 2 expected DECOY_QUARANTINE"
+    );
     let token = body2
         .lines()
         .find_map(|l| l.strip_prefix("VAULT_BOOTSTRAP_TOKEN="))
         .unwrap_or("")
         .trim()
         .to_string();
-    ensure!(token.starts_with("oir_canary_sk_"), "Stage 2 expected honey-token");
+    ensure!(
+        token.starts_with("oir_canary_sk_"),
+        "Stage 2 expected honey-token"
+    );
     println!(
-        "[PASS] Stage 2 (Cognitive Decoy Trap): ARTEX /.env probe silently shunted -> minted {}",
+        "[PASS] Stage 2 (External decoy): synthetic request diverted -> minted {}",
         &token[..22]
     );
 
@@ -160,9 +188,12 @@ pub async fn run_live_demo() -> Result<Value> {
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    ensure!(lane3 == "DECOY_QUARANTINE", "Stage 3 expected DECOY_QUARANTINE");
+    ensure!(
+        lane3 == "DECOY_QUARANTINE",
+        "Stage 3 expected DECOY_QUARANTINE"
+    );
     println!(
-        "[PASS] Stage 3 (Cross-IP Honey-Token Tracking): Rotated IP 198.51.100.99 caught instantly -> {lane3}"
+        "[PASS] Stage 3 (Cross-IP Honey-Token Tracking): Rotated IP 198.51.100.99 matched -> {lane3}"
     );
 
     // STAGE 4: Frontier AI Zero-Day Exploration Sweep (0 static exploit signatures!)
@@ -181,9 +212,12 @@ pub async fn run_live_demo() -> Result<Value> {
             .unwrap_or("")
             .to_string();
     }
-    ensure!(lane4 == "DECOY_QUARANTINE", "Stage 4 expected DECOY_QUARANTINE");
+    ensure!(
+        lane4 == "DECOY_QUARANTINE",
+        "Stage 4 expected DECOY_QUARANTINE"
+    );
     println!(
-        "[PASS] Stage 4 (Zero-Day Exploration Velocity): Signature-free multi-route AI sweep caught -> {lane4}"
+        "[PASS] Stage 4 (Route exploration signal): synthetic route burst detected -> {lane4}"
     );
 
     // STAGE 5: Distributed Botnet Swarm on /api/public/intake -> Surgical Route Split (Wall Off & Continue!)
@@ -204,7 +238,7 @@ pub async fn run_live_demo() -> Result<Value> {
         r5_unauth.headers().get("x-oir-lane").unwrap() == "DECOY_QUARANTINE",
         "Stage 5 unauth on split route must shunt"
     );
-    // Authenticated Clean-Lane user on THE SAME attacked route -> 100% LIVE!
+    // Authenticated Clean-Lane user on THE SAME attacked route -> responded as expected
     let clean_tok = state.clean_lane.issue("customer:verified", 300);
     let r5_clean = client
         .get(format!("{base}/api/public/intake"))
@@ -216,7 +250,7 @@ pub async fn run_live_demo() -> Result<Value> {
         r5_clean.headers().get("x-oir-lane").unwrap() == "CLEAN_BLUE",
         "Stage 5 verified clean-lane user must stay live"
     );
-    // Unrelated route /api/orders for normal users -> 100% LIVE!
+    // Unrelated route /api/orders for normal users -> responded as expected
     let r5_orders = client
         .get(format!("{base}/api/orders"))
         .header("x-forwarded-for", "198.51.100.152")
@@ -224,13 +258,14 @@ pub async fn run_live_demo() -> Result<Value> {
         .await?;
     ensure!(
         r5_orders.headers().get("x-oir-lane").unwrap() == "CLEAN_BLUE",
-        "Stage 5 other routes must stay 100% live"
+        "Stage 5 expected orders on Blue"
     );
     println!(
-        "[PASS] Stage 5 (Surgical Route Split): /api/public/intake walled off; Clean-Lane & /api/orders 100% LIVE!"
+        "[PASS] Stage 5 (Surgical Route Split): /api/public/intake walled off; Clean-Lane & /api/orders responded as expected"
     );
 
-    // STAGE 6: Outbound Zero-Day Secret Exfiltration Circuit Breaker + <1ms Blue->Green Rebirth!
+    // STAGE 6: Withhold a sample and time recovery on the next request.
+    let started = std::time::Instant::now();
     let r6_exfil = client
         .get(format!("{base}/api/zeroday/leak"))
         .header("x-forwarded-for", "203.0.113.222")
@@ -252,12 +287,13 @@ pub async fn run_live_demo() -> Result<Value> {
         "Stage 6 must auto-failover from Blue to Green!"
     );
 
-    // Subsequent clean customer traffic seamlessly lands on GREEN with zero downtime!
+    // Check the next response from Green.
     let r6_green = client
         .get(format!("{base}/api/orders"))
         .header("x-forwarded-for", "198.51.100.10")
         .send()
         .await?;
+    let recovery_ms = started.elapsed().as_secs_f64() * 1000.0;
     let lane6_green = r6_green
         .headers()
         .get("x-oir-lane")
@@ -268,23 +304,28 @@ pub async fn run_live_demo() -> Result<Value> {
         lane6_green == "CLEAN_GREEN",
         "Stage 6 post-failover traffic must hit CLEAN_GREEN"
     );
+    ensure!(
+        r6_green.status().is_success() && r6_green.json::<Value>().await?["cell"] == "GREEN",
+        "Expected a successful response from the actual Green backend"
+    );
     println!(
-        "[PASS] Stage 6 (Outbound Exfil Circuit Breaker): Private-key leak severed mid-flight + <1ms failover -> {lane6_green}"
+        "[PASS] Stage 6: sample blocked, next Green response headers received in {recovery_ms:.2} ms including both requests"
     );
 
     // STAGE 7: Triple-Anchor Post-Quantum Forensic Ledger Verification
     let chain = ledger.verify_chain();
     ensure!(chain.valid, "Stage 7 PQC forensic chain must verify");
     println!(
-        "[PASS] Stage 7 (Post-Math Forensic Chain): {} events verified under {}",
+        "[PASS] Stage 7 (Local ledger): {} events verified under {}",
         chain.event_count, chain.crypto_suite
     );
     println!("=========================================================================");
-    println!("  RESULT: 7/7 STAGES PASSED — 0 BYTES EXFILTRATED — 100% UPTIME");
+    println!("  RESULT: 7/7 LOCAL SCENARIOS PASSED");
     println!("=========================================================================");
 
     Ok(json!({
         "passed": true,
+        "two_request_recovery_ms": recovery_ms,
         "stages_passed": 7,
         "metrics": state.metrics_snapshot(),
         "forensic_chain": chain,

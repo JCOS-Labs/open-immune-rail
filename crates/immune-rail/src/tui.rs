@@ -4,7 +4,7 @@ use std::io;
 use std::time::Duration;
 
 use anyhow::Result;
-use crossterm::event::{self, Event, KeyCode};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -18,6 +18,23 @@ use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph};
 use serde_json::{Value, json};
 
 pub async fn run_war_room_tui(control_url: &str) -> Result<()> {
+    let parsed = reqwest::Url::parse(control_url)?;
+    anyhow::ensure!(
+        parsed.scheme() == "http"
+            && parsed.path() == "/"
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.query().is_none()
+            && parsed.fragment().is_none(),
+        "use a local HTTP control address"
+    );
+    crate::server::local_bind(
+        control_url
+            .strip_prefix("http://")
+            .unwrap_or("")
+            .trim_end_matches('/'),
+    )?;
+    let token = crate::server::control_secret()?;
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
@@ -25,27 +42,52 @@ pub async fn run_war_room_tui(control_url: &str) -> Result<()> {
     let mut terminal = Terminal::new(backend)?;
 
     let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_millis(800))
         .build()?;
     let status_endpoint = format!("{}/tools/immune_status", control_url.trim_end_matches('/'));
-    let failover_endpoint =
-        format!("{}/tools/immune_failover_cell", control_url.trim_end_matches('/'));
+    let failover_endpoint = format!(
+        "{}/tools/immune_failover_cell",
+        control_url.trim_end_matches('/')
+    );
 
+    let mut pending: Option<&str> = None;
+    let mut notice = "";
     let mut latest_status: Value = json!({});
 
     loop {
-        let last_err: Option<String> =
-            match client.post(&status_endpoint).json(&json!({})).send().await {
-                Ok(resp) => match resp.json::<Value>().await {
-                    Ok(v) => {
-                        latest_status = v.get("result").cloned().unwrap_or(v);
-                        None
-                    }
-                    Err(e) => Some(format!("decode error: {e}")),
-                },
-                Err(e) => Some(format!("offline ({control_url}): {e}")),
-            };
+        let last_err: Option<String> = match client
+            .post(&status_endpoint)
+            .bearer_auth(&token)
+            .json(&json!({}))
+            .send()
+            .await
+        {
+            Ok(resp) if !resp.status().is_success() => {
+                Some(format!("status request failed: {}", resp.status()))
+            }
+            Ok(resp) => match resp.json::<Value>().await {
+                Ok(v) => {
+                    latest_status = v.get("result").cloned().unwrap_or(v);
+                    None
+                }
+                Err(e) => Some(format!("decode error: {e}")),
+            },
+            Err(e) => Some(format!("offline ({control_url}): {e}")),
+        };
 
+        if last_err.is_some() {
+            latest_status = json!({});
+        }
+        let target = match latest_status.get("active_cell").and_then(Value::as_str) {
+            Some("BLUE") => Some("GREEN"),
+            Some("GREEN") => Some("BLUE"),
+            _ => None,
+        };
+        if pending != target {
+            pending = None;
+        }
         terminal.draw(|f| {
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
@@ -131,7 +173,7 @@ pub async fn run_war_room_tui(control_url: &str) -> Result<()> {
                     Style::default().fg(Color::Yellow),
                 ))]
             } else if events.is_empty() {
-                vec![ListItem::new("No intrusion events logged yet — perimeter clean.")]
+                vec![ListItem::new("No recent events available.")]
             } else {
                 events
                     .into_iter()
@@ -157,30 +199,56 @@ pub async fn run_war_room_tui(control_url: &str) -> Result<()> {
             let list = List::new(items).block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .title("Triple-PQC Signed Forensic Stream (Newest First)"),
+                    .title("Recent local ledger events"),
             );
             f.render_widget(list, chunks[2]);
 
-            let footer = Paragraph::new(
-                " Keys: [q] Quit War-Room   [f] Trigger Manual <1ms Blue/Green Cell Failover ",
-            )
-            .block(Block::default().borders(Borders::ALL));
+            let prompt = match pending {
+                Some(dest) => format!(" Override to {dest} WITHOUT health checks? [y] confirm, other keys cancel"),
+                None => format!(" [q] Quit   [f] Manual switch   {notice}"),
+            };
+            let footer = Paragraph::new(prompt).block(Block::default().borders(Borders::ALL));
             f.render_widget(footer, chunks[3]);
         })?;
 
         if event::poll(Duration::from_millis(500))?
             && let Event::Key(key) = event::read()?
         {
+            if key.kind != KeyEventKind::Press {
+                continue;
+            }
+            let armed = pending.take();
             match key.code {
                 KeyCode::Char('q') | KeyCode::Esc => break,
                 KeyCode::Char('f') => {
-                    let _ = client
+                    pending = target;
+                    notice = "";
+                }
+                KeyCode::Char('y') if armed.is_some() => {
+                    let result = client
                         .post(&failover_endpoint)
-                        .json(&json!({"reason": "operator_war_room_hotkey"}))
+                        .bearer_auth(&token)
+                        .json(&json!({"target":armed, "reason": "confirmed_operator_override"}))
                         .send()
                         .await;
+                    let observed = match result {
+                        Ok(resp) if resp.status().is_success() => resp.json::<Value>().await.ok(),
+                        _ => None,
+                    };
+                    notice = if observed
+                        .as_ref()
+                        .and_then(|v| v.pointer("/result/active_cell"))
+                        .and_then(Value::as_str)
+                        == armed
+                    {
+                        "Destination confirmed."
+                    } else {
+                        "Outcome unknown. Check active cell."
+                    };
                 }
-                _ => {}
+                _ => {
+                    notice = "";
+                }
             }
         }
     }

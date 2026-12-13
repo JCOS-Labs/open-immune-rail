@@ -1,17 +1,17 @@
-//! Zero-downtime live HTTP reverse proxy with:
+//! Defensive HTTP reverse proxy with:
 //! 1. Dynamic steering across `Blue`, `Green`, and `Decoy` (external URL or embedded in-process Mirage VFS).
-//! 2. Outbound Response Exfiltration Circuit Breaker ("Reverse Firewall") with automatic `<1 ms` Blue->Green failover.
+//! 2. Outbound Response Exfiltration Circuit Breaker ("Reverse Firewall") with health-gated Blue to Green recovery.
 //! 3. Drop-in `/authz` Forward-Auth endpoint for 3-line Caddy / Traefik / Nginx integration.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use axum::Router;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
-use axum::Router;
 use serde_json::json;
 
 use immune_core::state::CLEAN_LANE_HEADER;
@@ -26,9 +26,14 @@ pub struct ProxyUpstreams {
     pub green_url: String,
     /// Pass `"embedded"` (default) to serve the Mirage Cognitive Labyrinth in-process
     /// with zero extra setup, or pass an `http://...` URL to forward to an external
-    /// air-gapped Docker decoy container!
+    /// separately deployed decoy service.
     pub decoy_url: String,
+    /// Only a local, exclusive gateway can assert one canonical client IP.
     pub trust_forwarded_for: bool,
+    /// Explicit opt-in for automatic Blue to Green recovery.
+    pub standby_health_path: Option<String>,
+    /// Offer only the local assessment endpoint. Never send requests to an origin.
+    pub observe_only: bool,
 }
 
 #[derive(Clone)]
@@ -36,10 +41,13 @@ struct ProxyState {
     engine: Arc<InspectEngine>,
     upstreams: ProxyUpstreams,
     client: reqwest::Client,
+    in_flight: Arc<tokio::sync::Semaphore>,
 }
 
 pub fn build_immune_proxy_router(engine: Arc<InspectEngine>, upstreams: ProxyUpstreams) -> Router {
     let client = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(std::time::Duration::from_secs(3))
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("reqwest client builds");
@@ -47,9 +55,13 @@ pub fn build_immune_proxy_router(engine: Arc<InspectEngine>, upstreams: ProxyUps
         engine,
         upstreams,
         client,
+        in_flight: Arc::new(tokio::sync::Semaphore::new(8)),
     };
     Router::new()
-        .route("/_oir/authz", get(forward_auth_handler).post(forward_auth_handler))
+        .route(
+            "/_oir/authz",
+            get(forward_auth_handler).post(forward_auth_handler),
+        )
         .fallback(any(proxy_handler))
         .with_state(state)
 }
@@ -60,17 +72,12 @@ async fn forward_auth_handler(
     headers: HeaderMap,
     req: Request,
 ) -> Response {
-    let source_ip = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(|s| s.trim().to_string())
-        .or_else(|| {
-            req.extensions()
-                .get::<ConnectInfo<SocketAddr>>()
-                .map(|c| c.0.ip().to_string())
-        })
-        .unwrap_or_else(|| "127.0.0.1".to_string());
+    if !state.upstreams.trust_forwarded_for {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Some(source_ip) = client_address(&req, true) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
 
     let orig_uri = headers
         .get("x-forwarded-uri")
@@ -109,13 +116,32 @@ async fn forward_auth_handler(
         body_preview: String::new(),
     });
 
+    if state.upstreams.observe_only {
+        let disposition = match verdict {
+            ThreatVerdict::Allow { .. } => "WOULD_ALLOW",
+            ThreatVerdict::DropEdge { .. } => "WOULD_DROP",
+            ThreatVerdict::ShuntToDecoy { .. } => "WOULD_DIVERT",
+        };
+        return (
+            StatusCode::OK,
+            [("x-oir-verdict", disposition)],
+            "OBSERVATION_ONLY",
+        )
+            .into_response();
+    }
     match verdict {
         ThreatVerdict::Allow { cell, .. } => (
             StatusCode::OK,
-            [("x-oir-verdict", "ALLOW"), ("x-oir-active-cell", match cell {
-                ActiveCell::Blue => "BLUE",
-                ActiveCell::Green => "GREEN",
-            })],
+            [
+                ("x-oir-verdict", "ALLOW"),
+                (
+                    "x-oir-active-cell",
+                    match cell {
+                        ActiveCell::Blue => "BLUE",
+                        ActiveCell::Green => "GREEN",
+                    },
+                ),
+            ],
             "OK",
         )
             .into_response(),
@@ -140,25 +166,101 @@ async fn forward_auth_handler(
     }
 }
 
-async fn proxy_handler(State(state): State<ProxyState>, req: Request) -> Response {
-    let peer_ip = req
+fn client_address(req: &Request, forwarded: bool) -> Option<String> {
+    let peer = req
         .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|c| c.0.ip().to_string())
-        .unwrap_or_else(|| "127.0.0.1".to_string());
+        .get::<ConnectInfo<SocketAddr>>()?
+        .0
+        .ip()
+        .to_canonical();
+    if !forwarded {
+        return Some(peer.to_string());
+    }
+    if !peer.is_loopback() {
+        return None;
+    }
+    let mut ips = req.headers().get_all("x-forwarded-for").iter();
+    let ip = ips
+        .next()?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse::<std::net::IpAddr>()
+        .ok()?;
+    if ips.next().is_some() {
+        return None;
+    }
+    Some(ip.to_canonical().to_string())
+}
 
-    let source_ip = if state.upstreams.trust_forwarded_for {
-        req.headers()
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(',').next())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(peer_ip)
+// Only a synthetic page class and fresh, non-authorizing token cross the
+// boundary. Never forward original paths, query strings, bodies or headers.
+fn decoy_page(path: &str) -> &'static str {
+    match path.to_ascii_lowercase().as_str() {
+        "/.env" | "/.env.local" | "/.env.production" => "/.env",
+        "/.git/config" => "/.git/config",
+        p if p.contains("vault") || p.contains("challenge") => "/vault/challenge",
+        p if p.contains("graphql") || p.contains("backup") => "/backup",
+        _ => "/",
+    }
+}
+
+async fn external_decoy(state: &ProxyState, path: &str, ip: &str) -> Response {
+    let page = decoy_page(path);
+    let token = state.engine.state.mint_honeytoken(ip, page);
+    let url = format!(
+        "{}{}",
+        state.upstreams.decoy_url.trim_end_matches('/'),
+        page
+    );
+    let request = state
+        .client
+        .get(url)
+        .timeout(std::time::Duration::from_secs(4))
+        .header("x-oir-decoy-token", token.token);
+    let Ok(mut reply) = request.send().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    if !reply.status().is_success() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    let mut body = Vec::new();
+    loop {
+        match reply.chunk().await {
+            Ok(None) => break,
+            Ok(Some(chunk)) if body.len() + chunk.len() <= 65536 => body.extend_from_slice(&chunk),
+            _ => return StatusCode::BAD_GATEWAY.into_response(),
+        }
+    }
+    let mime = if page.starts_with("/.") {
+        "text/plain"
     } else {
-        peer_ip
+        "application/json"
+    };
+    (
+        [
+            ("x-oir-lane", "DECOY_QUARANTINE"),
+            ("content-type", mime),
+            ("cache-control", "no-store"),
+            ("x-content-type-options", "nosniff"),
+            ("content-security-policy", "default-src 'none'; sandbox"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+async fn proxy_handler(State(state): State<ProxyState>, req: Request) -> Response {
+    if state.upstreams.observe_only {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Some(source_ip) = client_address(&req, state.upstreams.trust_forwarded_for) else {
+        return StatusCode::BAD_REQUEST.into_response();
     };
 
+    let Ok(_permit) = state.in_flight.try_acquire() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
     let method = req.method().clone();
     let uri = req.uri().clone();
     let path = uri.path().to_string();
@@ -183,9 +285,15 @@ async fn proxy_handler(State(state): State<ProxyState>, req: Request) -> Respons
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
 
-    let body_bytes = match axum::body::to_bytes(req.into_body(), 32 * 1024 * 1024).await {
-        Ok(b) => b,
-        Err(_) => return (StatusCode::PAYLOAD_TOO_LARGE, "Body exceeds limit").into_response(),
+    let body_bytes = match tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        axum::body::to_bytes(req.into_body(), 32 * 1024 * 1024),
+    )
+    .await
+    {
+        Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
+        Ok(Ok(b)) => b,
+        Ok(Err(_)) => return (StatusCode::PAYLOAD_TOO_LARGE, "Body exceeds limit").into_response(),
     };
     let preview_len = body_bytes.len().min(4096);
     let body_preview = String::from_utf8_lossy(&body_bytes[..preview_len]).to_string();
@@ -202,7 +310,6 @@ async fn proxy_handler(State(state): State<ProxyState>, req: Request) -> Respons
         body_preview,
     });
 
-    let mut is_protected_caller = false;
     let (target_base, lane_label) = match verdict {
         ThreatVerdict::DropEdge { reason, .. } => {
             return (
@@ -218,32 +325,23 @@ async fn proxy_handler(State(state): State<ProxyState>, req: Request) -> Respons
                 || state.upstreams.decoy_url.is_empty()
             {
                 let honey = state.engine.state.mint_honeytoken(&source_ip, &path);
-                let mut resp =
-                    synthesize_cognitive_decoy(&source_ip, &path, &query, &honey.token);
+                let mut resp = synthesize_cognitive_decoy(&source_ip, &path, &query, &honey.token);
                 resp.headers_mut().insert(
                     HeaderName::from_static("x-oir-lane"),
                     HeaderValue::from_static("DECOY_EMBEDDED"),
                 );
                 return resp;
             }
-            (&state.upstreams.decoy_url, "DECOY_QUARANTINE")
+            return external_decoy(&state, &path, &source_ip).await;
         }
         ThreatVerdict::Allow {
             cell: ActiveCell::Blue,
-            protected,
             ..
-        } => {
-            is_protected_caller = protected;
-            (&state.upstreams.blue_url, "CLEAN_BLUE")
-        }
+        } => (&state.upstreams.blue_url, "CLEAN_BLUE"),
         ThreatVerdict::Allow {
             cell: ActiveCell::Green,
-            protected,
             ..
-        } => {
-            is_protected_caller = protected;
-            (&state.upstreams.green_url, "CLEAN_GREEN")
-        }
+        } => (&state.upstreams.green_url, "CLEAN_GREEN"),
     };
 
     let target_url = if query.is_empty() {
@@ -257,8 +355,25 @@ async fn proxy_handler(State(state): State<ProxyState>, req: Request) -> Respons
     };
     let mut outbound = state.client.request(req_method, &target_url);
     for (k, v) in &headers {
-        if k.as_str().eq_ignore_ascii_case("host")
-            || k.as_str().eq_ignore_ascii_case("content-length")
+        let name = k.as_str();
+        if matches!(
+            name,
+            "host"
+                | "content-length"
+                | "transfer-encoding"
+                | "connection"
+                | "proxy-authorization"
+                | "proxy-connection"
+                | "keep-alive"
+                | "upgrade"
+                | "te"
+                | "trailer"
+                | "forwarded"
+                | "x-real-ip"
+                | "accept-encoding"
+        ) || name.starts_with("x-oir-")
+            || name.starts_with("x-forwarded-")
+            || name.starts_with("tailscale-")
         {
             continue;
         }
@@ -267,24 +382,54 @@ async fn proxy_handler(State(state): State<ProxyState>, req: Request) -> Respons
         }
     }
     outbound = outbound
+        .header("accept-encoding", "identity")
+        .header("x-forwarded-for", &source_ip)
         .header("x-oir-source-ip", &source_ip)
         .header("x-oir-lane", lane_label)
         .body(body_bytes);
 
-    match outbound.send().await {
-        Ok(upstream_resp) => {
+    match outbound
+        .timeout(std::time::Duration::from_secs(60))
+        .send()
+        .await
+    {
+        Ok(mut upstream_resp) => {
             let status = StatusCode::from_u16(upstream_resp.status().as_u16())
                 .unwrap_or(StatusCode::BAD_GATEWAY);
             let resp_headers = upstream_resp.headers().clone();
-            let resp_body = upstream_resp.bytes().await.unwrap_or_default();
+            // Buffered mode does not silently forward undecoded payloads,
+            // partial upstream reads, or pretend to support event streams.
+            if resp_headers
+                .get_all("content-encoding")
+                .iter()
+                .any(|h| !h.as_bytes().eq_ignore_ascii_case(b"identity"))
+                || resp_headers
+                    .get("content-type")
+                    .and_then(|h| h.to_str().ok())
+                    .is_some_and(|m| {
+                        m.split(';')
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .eq_ignore_ascii_case("text/event-stream")
+                    })
+            {
+                return StatusCode::BAD_GATEWAY.into_response();
+            }
+            let mut resp_body = Vec::new();
+            loop {
+                match upstream_resp.chunk().await {
+                    Ok(None) => break,
+                    Ok(Some(c)) if resp_body.len() + c.len() <= 32 * 1024 * 1024 => {
+                        resp_body.extend_from_slice(&c)
+                    }
+                    _ => return StatusCode::BAD_GATEWAY.into_response(),
+                }
+            }
 
-            // OUTBOUND EXFILTRATION CIRCUIT BREAKER ("Reverse Firewall"):
-            // If an unverified caller triggered a zero-day leak of private keys or raw secrets,
-            // sever the response BEFORE a single byte leaves the box and flip Blue->Green!
-            if !is_protected_caller
-                && lane_label.starts_with("CLEAN_")
-                && let OutboundVerdict::SeverExfiltration { marker_label } =
-                    inspect_outbound_response(&resp_body)
+            // A trusted operator is exempt from bans, never from leak prevention.
+            if let OutboundVerdict::SeverExfiltration { marker_label } =
+                inspect_outbound_response(&resp_body)
             {
                 state.engine.state.record_outbound_exfil_block();
                 state.engine.state.quarantine_ip(
@@ -294,16 +439,37 @@ async fn proxy_handler(State(state): State<ProxyState>, req: Request) -> Respons
                     100,
                     3600,
                 );
-                let new_cell = state
-                    .engine
-                    .state
-                    .failover_cell(&format!("outbound_exfil_detected:{marker_label}:{path}"));
+                let mut switched = false;
+                if lane_label == "CLEAN_BLUE"
+                    && let Some(path) = state.upstreams.standby_health_path.as_deref()
+                {
+                    let url = format!(
+                        "{}{}",
+                        state.upstreams.green_url.trim_end_matches('/'),
+                        path
+                    );
+                    let ready = state
+                        .client
+                        .get(url)
+                        .timeout(std::time::Duration::from_secs(2))
+                        .send()
+                        .await
+                        .is_ok_and(|r| r.status().is_success());
+                    if ready {
+                        switched = state.engine.state.promote_ready_green(&marker_label);
+                    }
+                }
+                let new_cell = state.engine.state.active_cell();
                 let _ = state.engine.state.ledger.append(
                     "OUTBOUND_EXFILTRATION_SEVERED",
                     Severity::Critical,
                     Some(source_ip),
                     Some(path),
-                    "RESPONSE_SEVERED_AND_CELL_FAILED_OVER",
+                    if switched {
+                        "RESPONSE_SEVERED_AND_CELL_FAILED_OVER"
+                    } else {
+                        "RESPONSE_SEVERED"
+                    },
                     json!({
                         "secret_marker": marker_label,
                         "new_active_cell": new_cell,
@@ -319,6 +485,18 @@ async fn proxy_handler(State(state): State<ProxyState>, req: Request) -> Respons
 
             let mut builder = Response::builder().status(status);
             for (k, v) in &resp_headers {
+                if matches!(
+                    k.as_str(),
+                    "connection"
+                        | "transfer-encoding"
+                        | "keep-alive"
+                        | "trailer"
+                        | "upgrade"
+                        | "proxy-authenticate"
+                ) || k.as_str().starts_with("x-oir-")
+                {
+                    continue;
+                }
                 if let (Ok(hn), Ok(hv)) = (
                     HeaderName::from_bytes(k.as_str().as_bytes()),
                     HeaderValue::from_bytes(v.as_bytes()),
@@ -331,10 +509,189 @@ async fn proxy_handler(State(state): State<ProxyState>, req: Request) -> Respons
                 .body(Body::from(resp_body))
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
-        Err(err) => (
-            StatusCode::BAD_GATEWAY,
-            format!("Upstream cell unreachable ({lane_label}): {err}"),
-        )
-            .into_response(),
+        Err(_) => (StatusCode::BAD_GATEWAY, "Upstream unavailable").into_response(),
+    }
+}
+
+#[cfg(test)]
+mod checks {
+    use super::*;
+    use crate::InspectConfig;
+    use immune_core::{CleanLaneSigner, ForensicLedger, ImmuneState, ProtectedNetworks};
+
+    #[test]
+    fn identity_is_bound_to_the_transport() {
+        let mut req = Request::new(Body::empty());
+        assert!(client_address(&req, false).is_none());
+        req.extensions_mut().insert(ConnectInfo(
+            "192.0.2.10:1234".parse::<SocketAddr>().unwrap(),
+        ));
+        req.headers_mut()
+            .insert("x-forwarded-for", "192.0.2.25".parse().unwrap());
+        assert_eq!(client_address(&req, false).as_deref(), Some("192.0.2.10"));
+        assert!(client_address(&req, true).is_none());
+        req.extensions_mut()
+            .insert(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>().unwrap()));
+        assert_eq!(client_address(&req, true).as_deref(), Some("192.0.2.25"));
+        req.headers_mut()
+            .append("x-forwarded-for", "192.0.2.26".parse().unwrap());
+        assert!(client_address(&req, true).is_none());
+        req.headers_mut().remove("x-forwarded-for");
+        assert!(client_address(&req, true).is_none());
+    }
+
+    async fn local(app: Router) -> String {
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", socket.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(
+                socket,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap()
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn observer_classifies_without_proxying_or_enforcing() {
+        let state = Arc::new(ImmuneState::new(
+            ProtectedNetworks::default(),
+            Arc::new(ForensicLedger::in_memory(None)),
+            CleanLaneSigner::random(),
+        ));
+        let proxy = local(build_immune_proxy_router(
+            Arc::new(InspectEngine::new(state.clone(), InspectConfig::default())),
+            ProxyUpstreams {
+                blue_url: String::new(),
+                green_url: String::new(),
+                decoy_url: String::new(),
+                trust_forwarded_for: true,
+                observe_only: true,
+                standby_health_path: None,
+            },
+        ))
+        .await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for (ip, uri, expected) in [
+            ("192.0.2.30", "/.env", "WOULD_DIVERT"),
+            ("192.0.2.31", "/invoices", "WOULD_ALLOW"),
+        ] {
+            let resp = client
+                .get(format!("{proxy}/_oir/authz"))
+                .header("x-forwarded-for", ip)
+                .header("x-forwarded-uri", uri)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            assert_eq!(resp.headers()["x-oir-verdict"], expected);
+        }
+        assert!(state.list_honeytokens().is_empty());
+        assert_eq!(client.get(proxy).send().await.unwrap().status(), 404);
+    }
+
+    #[tokio::test]
+    async fn separate_decoy_receives_only_synthetic_request() {
+        let decoy = local(Router::new().fallback(any(|r: Request| async move {
+            let valid = r.uri() == "/.env"
+                && r.method() == "GET"
+                && r.headers().get("x-oir-decoy-token").is_some()
+                && [
+                    "authorization",
+                    "cookie",
+                    "x-private-info",
+                    "x-forwarded-for",
+                    "x-oir-source-ip",
+                ]
+                .iter()
+                .all(|k| !r.headers().contains_key(*k))
+                && axum::body::to_bytes(r.into_body(), 64)
+                    .await
+                    .unwrap()
+                    .is_empty();
+            if valid {
+                ([("set-cookie", "ignored=yes")], "synthetic").into_response()
+            } else {
+                StatusCode::BAD_REQUEST.into_response()
+            }
+        })))
+        .await;
+        let state = Arc::new(ImmuneState::new(
+            ProtectedNetworks::default(),
+            Arc::new(ForensicLedger::in_memory(None)),
+            CleanLaneSigner::random(),
+        ));
+        let proxy = local(build_immune_proxy_router(
+            Arc::new(InspectEngine::new(state.clone(), InspectConfig::default())),
+            ProxyUpstreams {
+                blue_url: String::new(),
+                green_url: String::new(),
+                decoy_url: decoy,
+                trust_forwarded_for: true,
+                observe_only: false,
+                standby_health_path: None,
+            },
+        ))
+        .await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client
+            .post(format!("{proxy}/.env?private=sample"))
+            .header("x-forwarded-for", "192.0.2.30")
+            .header("authorization", "Bearer placeholder")
+            .header("cookie", "user=example")
+            .header("x-private-info", "private")
+            .body("private dummy payload")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert!(!resp.headers().contains_key("set-cookie"));
+        assert_eq!(resp.text().await.unwrap(), "synthetic");
+        assert_eq!(state.list_honeytokens().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn protected_user_is_safe_from_late_marker_and_unhealthy_backup() {
+        let blue = local(Router::new().fallback(get(|| async {
+            format!("{}{}", "x".repeat(64 * 1024), "-----BEGIN PRIVATE KEY-----")
+        })))
+        .await;
+        let green =
+            local(Router::new().fallback(get(|| async { StatusCode::SERVICE_UNAVAILABLE }))).await;
+        let state = Arc::new(ImmuneState::new(
+            ProtectedNetworks::default(),
+            Arc::new(ForensicLedger::in_memory(None)),
+            CleanLaneSigner::random(),
+        ));
+        let proxy = local(build_immune_proxy_router(
+            Arc::new(InspectEngine::new(state.clone(), InspectConfig::default())),
+            ProxyUpstreams {
+                blue_url: blue,
+                green_url: green,
+                decoy_url: "embedded".into(),
+                trust_forwarded_for: false,
+                observe_only: false,
+                standby_health_path: Some("/ready".into()),
+            },
+        ))
+        .await;
+        let resp = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(proxy)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 502);
+        assert!(!resp.text().await.unwrap().contains("PRIVATE KEY"));
+        assert_eq!(state.active_cell(), ActiveCell::Blue);
+        assert_eq!(state.metrics_snapshot().quarantined_ip_count, 0);
+        assert!(state.promote_ready_green("test"));
+        assert!(!state.promote_ready_green("duplicate"));
+        assert_eq!(state.active_cell(), ActiveCell::Green);
+        assert_eq!(state.metrics_snapshot().cell_failovers, 1);
     }
 }

@@ -1,6 +1,5 @@
-//! Zero-downtime active reverse proxy, <50 us inline RASP, zero-day exploration
-//! velocity detector, outbound exfiltration circuit breaker, surgical per-route
-//! splitting, and Blue/Green cell failover.
+//! Active reverse proxy, route monitoring, bounded response inspection,
+//! route splitting and Blue/Green selection.
 
 pub mod inspect;
 pub mod proxy;

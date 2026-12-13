@@ -1,9 +1,9 @@
-# 60-Second Turnkey Zero-Downtime Deployment (`docker compose -f docker-compose.quickstart.yml up --build`)
+# Local-only integration example (`docker compose -f docker-compose.quickstart.yml up --build`)
 #
 # Architecture:
-#   Internet -> immune-proxy (:8080)
+#   Local host -> immune-proxy (:8080)
 #                 ├── Clean traffic        -> app-blue / app-green (clean_prod_net)
-#                 └── Hostile / Split Lane -> immune-decoy (air-gapped immune_quarantine_net, internal: true)
+#                 └── Hostile / Split Lane -> immune-decoy (internal bridge immune_quarantine_net, internal: true)
 
 services:
   immune-proxy:
@@ -15,7 +15,7 @@ services:
       - "--listen"
       - "0.0.0.0:8080"
       - "--control-bind"
-      - "127.0.0.1:8797"
+      - ""
       - "--blue"
       - "http://app-blue:5678"
       - "--green"
@@ -23,9 +23,9 @@ services:
       - "--decoy"
       - "http://immune-decoy:8799"
       - "--auto-sync-intel-secs"
-      - "1800"
+      - "0"
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     networks:
       - clean_prod_net
       - immune_quarantine_net
@@ -34,6 +34,7 @@ services:
       - app-green
       - immune-decoy
     read_only: true
+    cap_drop: [ALL]
     security_opt:
       - no-new-privileges:true
 
@@ -72,4 +73,4 @@ networks:
     driver: bridge
   immune_quarantine_net:
     driver: bridge
-    internal: true # STRICT AIR-GAP: Zero internet egress, zero access to clean_prod_net!
+    internal: true # Proxy reachable on this bridge. Verify host isolation separately.

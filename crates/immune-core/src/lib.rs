@@ -1,6 +1,6 @@
 //! Core types, self-lockout immunity, prompt-injection sanitizer,
 //! Triple-Anchor Post-Quantum (`Ed25519 + ML-DSA-65 + SLH-DSA-SHA2-128f`) forensic ledger,
-//! and zero-downtime route/cell/antigen state.
+//! and runtime route, cell and rule state.
 
 pub mod ledger;
 pub mod pqc;

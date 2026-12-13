@@ -27,12 +27,16 @@ use crate::registry::ImmuneCommandRegistry;
 #[command(
     name = "immune-rail",
     version,
-    about = "open-immune-rail v1.0: Zero-downtime Rust cyber immune system (YARA-X AV + Live CISA/OSV Antigen Feeds + Cognitive Mirage Decoy + Outbound Exfil Breaker + FIPS 204/205 PQC + MCP)"
+    about = "Local defensive proxy, incident rehearsal and host monitoring"
 )]
 struct Cli {
     /// Optional path to durable redb forensic ledger (in-memory if omitted).
     #[arg(long, global = true)]
     ledger_db: Option<PathBuf>,
+
+    /// Reject startup unless this independently retained checkpoint matches.
+    #[arg(long, global = true)]
+    trusted_checkpoint: Option<PathBuf>,
 
     /// Optional directory containing custom .yar/.yara rules.
     #[arg(long, global = true)]
@@ -44,6 +48,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Export a verified, non-secret ledger checkpoint to a new file.
+    Checkpoint { output: PathBuf },
     /// Start the localhost HTTP control plane (default 127.0.0.1:8797) with optional real-time AV watchdog & live intel sync.
     Serve {
         #[arg(long, default_value = "127.0.0.1:8797")]
@@ -57,7 +63,7 @@ enum Commands {
     },
     /// Start the JSON-RPC 2.0 stdio MCP server (17 tools).
     Mcp,
-    /// Start the standalone air-gapped Mirage Cognitive Decoy & bounded AI Labyrinth server.
+    /// Start the standalone separate Mirage Cognitive Decoy & bounded AI Labyrinth server.
     Decoy {
         #[arg(long, default_value = "127.0.0.1:8799")]
         listen: String,
@@ -66,7 +72,7 @@ enum Commands {
         #[arg(long, default_value_t = 1200)]
         tarpit_delay_ms: u64,
     },
-    /// Start the zero-downtime immune reverse proxy (Blue/Green clean cells + embedded or external Decoy + Outbound Exfil Breaker + /_oir/authz).
+    /// Start the defensive reverse proxy (Blue/Green clean cells + embedded or external Decoy + Outbound Exfil Breaker + /_oir/authz).
     Proxy {
         #[arg(long, default_value = "127.0.0.1:8798")]
         listen: String,
@@ -74,13 +80,24 @@ enum Commands {
         blue: String,
         #[arg(long, default_value = "http://127.0.0.1:5011")]
         green: String,
-        /// Pass "embedded" (default zero-config!) or an external air-gapped decoy URL like "http://127.0.0.1:8799".
+        /// Allow one-way automatic recovery only after this Green readiness endpoint succeeds.
+        #[arg(long)]
+        standby_health_path: Option<String>,
+        /// Pass "embedded" (default zero-config!) or an external separate decoy URL like "http://127.0.0.1:8799".
         #[arg(long, default_value = "embedded")]
         decoy: String,
+        /// Only for an exclusive local gateway that overwrites client identity.
         #[arg(long, default_value_t = false)]
         trust_forwarded_for: bool,
+        /// Only classify local forward-auth copies. No upstream forwarding or decisions.
+        #[arg(
+            long,
+            requires = "trust_forwarded_for",
+            conflicts_with = "standby_health_path"
+        )]
+        observe_only: bool,
         /// Also launch the control plane on this address (e.g. 127.0.0.1:8797) sharing the exact live state!
-        #[arg(long, default_value = "127.0.0.1:8797")]
+        #[arg(long, default_value = "")]
         control_bind: String,
         /// Directories to monitor continuously with real-time OS filesystem events + YARA-X.
         #[arg(long)]
@@ -94,7 +111,7 @@ enum Commands {
         #[arg(long, default_value = "http://127.0.0.1:8797")]
         control_url: String,
     },
-    /// Run a self-contained 7-stage live zero-downtime attack & PQC forensic simulation in 2 seconds!
+    /// Run seven local proxy, recovery and forensic integrity checks.
     Demo,
     /// Pull live zero-API-key threat feeds right now (CISA KEV, Spamhaus DROP, Feodo C2, SANS ISC).
     SyncIntel,
@@ -140,9 +157,33 @@ fn build_core_services(
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    let pin = if let Some(path) = cli.trusted_checkpoint {
+        Some(serde_json::from_slice::<
+            immune_core::ledger::LedgerCheckpoint,
+        >(&std::fs::read(path)?)?)
+    } else {
+        None
+    };
+    if pin.is_some() || matches!(cli.command, Commands::Checkpoint { .. }) {
+        anyhow::ensure!(
+            cli.ledger_db
+                .as_ref()
+                .is_some_and(|p| p.is_file() && p.with_extension("keyring.json").is_file()),
+            "checkpoints require an existing --ledger-db and signing keys"
+        );
+    }
     let (state, av) = build_core_services(cli.ledger_db, cli.rules_dir)?;
+    if let Some(pin) = pin {
+        state.ledger.require_checkpoint(&pin)?;
+    }
 
     match cli.command {
+        Commands::Checkpoint { output } => {
+            use std::io::Write;
+            let mut file = std::fs::File::create_new(output)?;
+            file.write_all(&serde_json::to_vec_pretty(&state.ledger.checkpoint())?)?;
+            file.sync_all()?;
+        }
         Commands::Serve {
             bind,
             watch_dir,
@@ -164,8 +205,8 @@ async fn main() -> Result<()> {
                     .clone()
                     .spawn_auto_refresh_loop(state, auto_sync_intel_secs);
             }
-            let router = server::build_control_router(reg);
-            let listener = tokio::net::TcpListener::bind(&bind).await?;
+            let router = server::build_control_router(reg, &server::control_secret()?);
+            let listener = tokio::net::TcpListener::bind(server::local_bind(&bind)?).await?;
             eprintln!("open-immune-rail control plane listening on http://{bind}");
             axum::serve(listener, router).await?;
         }
@@ -197,8 +238,10 @@ async fn main() -> Result<()> {
             listen,
             blue,
             green,
+            standby_health_path,
             decoy,
             trust_forwarded_for,
+            observe_only,
             control_bind,
             watch_dir,
             auto_sync_intel_secs,
@@ -219,9 +262,23 @@ async fn main() -> Result<()> {
                     .clone()
                     .spawn_auto_refresh_loop(state.clone(), auto_sync_intel_secs);
             }
+            if let Some(path) = &standby_health_path {
+                anyhow::ensure!(
+                    path.starts_with('/')
+                        && !path.starts_with("//")
+                        && !path.contains(['?', '#'])
+                        && green.trim_end_matches('/') != blue.trim_end_matches('/'),
+                    "provide a local readiness path and distinct upstreams"
+                );
+            }
+            if trust_forwarded_for {
+                server::local_bind(&listen)?;
+            }
             if !control_bind.is_empty() {
-                let ctrl_router = server::build_control_router(reg.clone());
-                let ctrl_listener = tokio::net::TcpListener::bind(&control_bind).await?;
+                let ctrl_router =
+                    server::build_control_router(reg.clone(), &server::control_secret()?);
+                let ctrl_listener =
+                    tokio::net::TcpListener::bind(server::local_bind(&control_bind)?).await?;
                 eprintln!("open-immune-rail control plane listening on http://{control_bind}");
                 tokio::spawn(async move {
                     let _ = axum::serve(ctrl_listener, ctrl_router).await;
@@ -234,8 +291,10 @@ async fn main() -> Result<()> {
                 ProxyUpstreams {
                     blue_url: blue,
                     green_url: green,
+                    standby_health_path,
                     decoy_url: decoy,
                     trust_forwarded_for,
+                    observe_only,
                 },
             );
             let listener = tokio::net::TcpListener::bind(&listen).await?;

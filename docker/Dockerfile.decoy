@@ -1,13 +1,17 @@
-# Dedicated air-gapped decoy node container for open-immune-rail (`immune-decoy`).
+# Isolated network decoy container for open-immune-rail (`immune-decoy`).
 # Run with: --network immune_quarantine_net (internal: true), --read-only,
 #           --cap-drop=ALL, --security-opt=no-new-privileges:true,
 #           --cpus=0.25, --memory=128m
-FROM rust:1.85-slim AS builder
+FROM rust:1.96-slim-bookworm AS builder
+RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev ca-certificates && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY . .
-RUN cargo build --release --bin immune-rail
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo build --jobs 4 --locked --release --bin immune-rail && cp target/release/immune-rail /tmp/immune-rail
 
 FROM gcr.io/distroless/cc-debian12:nonroot
-COPY --from=builder /src/target/release/immune-rail /usr/local/bin/immune-rail
+COPY --from=builder /tmp/immune-rail /usr/local/bin/immune-rail
 EXPOSE 8799
-ENTRYPOINT ["/usr/local/bin/immune-rail", "decoy", "--listen", "0.0.0.0:8799"]
+ENTRYPOINT ["/usr/local/bin/immune-rail"]
+CMD ["decoy", "--listen", "0.0.0.0:8799"]

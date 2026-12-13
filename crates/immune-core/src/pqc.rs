@@ -9,7 +9,9 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
-use ed25519_dalek::{Signature as EdSig, Signer as EdSigner, SigningKey, Verifier as EdVerifier, VerifyingKey};
+use ed25519_dalek::{
+    Signature as EdSig, Signer as EdSigner, SigningKey, Verifier as EdVerifier, VerifyingKey,
+};
 use fips204::ml_dsa_65;
 use fips204::traits::{SerDes as F204SerDes, Signer as F204Signer, Verifier as F204Verifier};
 use fips205::slh_dsa_sha2_128f;
@@ -131,7 +133,18 @@ impl TripleKeyring {
             slh_dsa_128f_pk_b64: B64.encode(kr.slh_pk.clone().into_bytes()),
             slh_dsa_128f_sk_b64: B64.encode(kr.slh_sk.clone().into_bytes()),
         };
-        fs::write(path, serde_json::to_string_pretty(&doc)?)?;
+        // Never replace a key created concurrently by a second process.
+        use std::io::Write;
+        let mut options = fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(path)?;
+        file.write_all(serde_json::to_string_pretty(&doc)?.as_bytes())?;
+        file.sync_all()?;
         Ok(kr)
     }
 

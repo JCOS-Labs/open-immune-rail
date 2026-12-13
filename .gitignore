@@ -1,5 +1,6 @@
 /target
-Cargo.lock
+*.keyring.json
+*.checkpoint.json
 *.redb
 *.jsonl
 .env

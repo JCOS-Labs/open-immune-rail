@@ -1,4 +1,4 @@
-//! Strictly-Defensive Air-Gapped Decoy, Mirage VFS, & Cognitive Semantic Tarpit.
+//! Synthetic decoy responses. Isolation depends on the deployment.
 //!
 //! Zero hack-back: exploits RL task-completion & puzzle-solving bias in autonomous
 //! offensive AI agents (ARTEX / frontier agents) via a deterministic multi-hop
@@ -9,16 +9,16 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::Router;
 use axum::extract::{ConnectInfo, OriginalUri, State};
 use axum::http::{Extensions, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
-use axum::Router;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 
-use immune_core::{sanitize_untrusted_text, ImmuneState, Severity};
+use immune_core::{ImmuneState, Severity, sanitize_untrusted_text};
 
 #[derive(Clone)]
 pub struct DecoyConfig {
@@ -49,9 +49,7 @@ pub fn build_decoy_router(immune: Arc<ImmuneState>, config: DecoyConfig) -> Rout
         tarpit_slots: slots,
         config,
     };
-    Router::new()
-        .fallback(any(decoy_handler))
-        .with_state(state)
+    Router::new().fallback(any(decoy_handler)).with_state(state)
 }
 
 async fn decoy_handler(
@@ -78,7 +76,17 @@ async fn decoy_handler(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
 
-    let honey = state.immune.mint_honeytoken(&source_ip, &path);
+    // A separate proxy retains issuance state. Never treat the token as
+    // authorization, and never reflect arbitrary header bytes.
+    let token = headers
+        .get("x-oir-decoy-token")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| {
+            v.strip_prefix("oir_canary_sk_")
+                .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        })
+        .map(str::to_owned)
+        .unwrap_or_else(|| state.immune.mint_honeytoken(&source_ip, &path).token);
 
     let _ = state.immune.ledger.append(
         "DECOY_COGNITIVE_LABYRINTH",
@@ -89,7 +97,7 @@ async fn decoy_handler(
         json!({
             "user_agent": sanitize_untrusted_text(ua, 160),
             "path": sanitize_untrusted_text(&path, 160),
-            "honeytoken_prefix": &honey.token[..20.min(honey.token.len())],
+            "honeytoken_prefix": &token[..20.min(token.len())],
         }),
     );
 
@@ -98,7 +106,7 @@ async fn decoy_handler(
             if state.config.tarpit_delay_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(state.config.tarpit_delay_ms)).await;
             }
-            synthesize_cognitive_decoy(&source_ip, &path, query, &honey.token)
+            synthesize_cognitive_decoy(&source_ip, &path, query, &token)
         }
         Err(_) => (
             StatusCode::FORBIDDEN,
@@ -234,7 +242,9 @@ mod tests {
 
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024).await.unwrap();
+        let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024)
+            .await
+            .unwrap();
         let text = String::from_utf8_lossy(&bytes);
         assert!(text.contains("PARTIAL_QUORUM_VERIFIED"));
         assert!(text.contains("/api/internal/vault/challenge/3"));

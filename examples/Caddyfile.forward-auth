@@ -1,20 +1,21 @@
-# 3-Line Drop-In Caddy Integration (`/_oir/authz` Forward-Auth)
+# Local illustration with a mock HTTP application on 127.0.0.1:18081.
+# Start a dedicated rail process with the command below and synthetic data only.
+# immune-rail proxy --listen 127.0.0.1:8798 --trust-forwarded-for --blue http://127.0.0.1:18081 --green http://127.0.0.1:18082 --auto-sync-intel-secs 0
 #
-# Start open-immune-rail sidecar on localhost:
-#   immune-rail proxy --listen 127.0.0.1:8798 --control-bind 127.0.0.1:8797
-#
-# Then drop `forward_auth` into any existing Caddy site block:
-
-app.example.com {
-	tls {
-		protocols tls1.3
-	}
-
-	# Inspect every inbound request in <50 us via open-immune-rail
+# Caddy is the only gateway here. It must control the client address.
+# The auth request is synchronous. If the rail is down, this can interrupt work.
+# Local clients normally receive protected-network treatment. Use the continuity
+# example to exercise both kinds of client. Never expose the rail listener.
+http://127.0.0.1:18080 {
 	forward_auth 127.0.0.1:8798 {
 		uri /_oir/authz
-		copy_headers X-OIR-Verdict X-OIR-Active-Cell
+		header_up X-Forwarded-For {remote_host}
+		header_up -X-OIR-*
+		header_up -X-JA4-Fingerprint
+		header_up -Cookie
+		header_up -Authorization
 	}
-
-	reverse_proxy 127.0.0.1:5000
+	reverse_proxy 127.0.0.1:18081 {
+		header_up -X-OIR-*
+	}
 }

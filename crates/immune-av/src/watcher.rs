@@ -1,9 +1,8 @@
 //! Always-on real-time OS filesystem & listening-socket antivirus watchdog.
 //!
 //! Uses `notify` native OS events (ReadDirectoryChangesW on Windows, inotify on Linux,
-//! FSEvents on macOS) to immediately scan any newly created or modified file with
-//! VirusTotal `yara-x` — and automatically triggers `<1 ms` Blue/Green cell failover
-//! when a critical runtime compromise (`.pth` drop, webshell, reverse shell) is detected!
+//! FSEvents on macOS) to request YARA-X scans on file changes.
+//! Automatic promotion on a match is disabled by default.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -32,7 +31,7 @@ impl Default for WatchdogConfig {
         Self {
             watched_dirs: Vec::new(),
             socket_poll_secs: 30,
-            auto_failover_on_yara_hit: true,
+            auto_failover_on_yara_hit: false,
             max_scan_file_bytes: 4 * 1024 * 1024,
         }
     }
@@ -116,7 +115,7 @@ pub fn spawn_realtime_watchdog(
                         }),
                     );
                     if cfg.auto_failover_on_yara_hit {
-                        state.failover_cell(&format!("realtime_yara_hit:{label}"));
+                        state.promote_ready_green("explicit_watchdog_policy");
                     }
                 }
             }

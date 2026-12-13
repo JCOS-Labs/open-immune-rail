@@ -3,7 +3,7 @@
 //! clean-lane HMAC, and real-time metrics for `immune-rail top`.
 
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use chrono::{DateTime, Duration, Utc};
@@ -224,11 +224,7 @@ impl ImmuneState {
     }
 
     pub fn metrics_snapshot(&self) -> ImmuneMetricsSnapshot {
-        let cidr_len = self
-            .blocked_cidrs
-            .read()
-            .map(|g| g.len())
-            .unwrap_or(0);
+        let cidr_len = self.blocked_cidrs.read().map(|g| g.len()).unwrap_or(0);
         ImmuneMetricsSnapshot {
             total_requests: self.total_requests.load(Ordering::Relaxed),
             clean_allowed: self.clean_allowed.load(Ordering::Relaxed),
@@ -253,29 +249,56 @@ impl ImmuneState {
         }
     }
 
-    pub fn failover_cell(&self, reason: &str) -> ActiveCell {
-        let prev = self.active_cell();
-        let next = match prev {
-            ActiveCell::Blue => ActiveCell::Green,
-            ActiveCell::Green => ActiveCell::Blue,
-        };
-        self.active_cell.store(
-            match next {
-                ActiveCell::Blue => 0,
-                ActiveCell::Green => 1,
-            },
-            Ordering::Release,
-        );
+    /// Automatic containment is one way. Only an operator can send traffic
+    /// back to Blue. Competing alerts must not toggle a cell back into use.
+    pub fn promote_ready_green(&self, reason: &str) -> bool {
+        if self
+            .active_cell
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
         self.cell_failovers.fetch_add(1, Ordering::Relaxed);
-        let _ = self.ledger.append(
+        if let Err(e) = self.ledger.append(
             "CELL_FAILOVER",
             Severity::Critical,
             None,
             None,
-            format!("FAILOVER_{prev:?}_TO_{next:?}"),
-            serde_json::json!({ "previous": prev, "active": next, "reason": reason }),
-        );
-        next
+            "AUTO_BLUE_TO_GREEN",
+            serde_json::json!({"reason":reason}),
+        ) {
+            eprintln!("Unable to record automatic cell change: {e}");
+        }
+        true
+    }
+
+    /// A retry names the same destination and leaves that cell active.
+    /// This is a privileged operator override without an automatic readiness check.
+    pub fn select_cell(&self, target: ActiveCell, reason: &str) -> bool {
+        let (from, to, action) = match target {
+            ActiveCell::Green => (0, 1, "MANUAL_BLUE_TO_GREEN"),
+            ActiveCell::Blue => (1, 0, "MANUAL_GREEN_TO_BLUE"),
+        };
+        if self
+            .active_cell
+            .compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        self.cell_failovers.fetch_add(1, Ordering::Relaxed);
+        if let Err(e) = self.ledger.append(
+            "CELL_FAILOVER",
+            Severity::Critical,
+            None,
+            None,
+            action,
+            serde_json::json!({ "active": target, "reason": reason }),
+        ) {
+            eprintln!("Unable to record manual cell change: {e}");
+        }
+        true
     }
 
     /// Replace or merge blocked CIDR netblocks from live threat feeds (Spamhaus DROP / Feodo),
@@ -423,7 +446,7 @@ impl ImmuneState {
         let now = Utc::now();
         if let Some(entry) = self.ip_quarantine.get(ip) {
             if entry.expires_at > now {
-                return Some(entry.clone());
+                return Some(entry.value().clone());
             }
         }
         self.ip_quarantine.remove(ip);
@@ -456,7 +479,7 @@ impl ImmuneState {
         let now = Utc::now();
         if let Some(entry) = self.ja4_quarantine.get(ja4) {
             if entry.expires_at > now {
-                return Some(entry.clone());
+                return Some(entry.value().clone());
             }
         }
         self.ja4_quarantine.remove(ja4);
@@ -540,14 +563,33 @@ impl ImmuneState {
             issued_at: Utc::now(),
             replay_hits: 0,
         };
+        if self.honey_tokens.len() >= 4096 {
+            let cutoff = Utc::now() - Duration::hours(24);
+            self.honey_tokens.retain(|_, v| v.issued_at >= cutoff);
+            if self.honey_tokens.len() >= 4096 {
+                let oldest = self
+                    .honey_tokens
+                    .iter()
+                    .min_by_key(|e| e.issued_at)
+                    .map(|e| e.key().clone());
+                if let Some(key) = oldest {
+                    self.honey_tokens.remove(&key);
+                }
+            }
+        }
         self.honey_tokens.insert(token, rec.clone());
         rec
     }
 
     pub fn detect_honeytoken_replay(&self, candidate: &str) -> Option<HoneyTokenRecord> {
-        for mut entry in self.honey_tokens.iter_mut() {
-            if candidate.contains(entry.key().as_str()) {
-                entry.value_mut().replay_hits += 1;
+        // Look up tokens in the candidate rather than scanning every token
+        // ever issued for every normal customer request.
+        const PREFIX: &str = "oir_canary_sk_";
+        for (offset, _) in candidate.match_indices(PREFIX) {
+            if let Some(token) = candidate.get(offset..offset + PREFIX.len() + 32)
+                && let Some(mut entry) = self.honey_tokens.get_mut(token)
+            {
+                entry.replay_hits += 1;
                 return Some(entry.value().clone());
             }
         }
@@ -573,7 +615,10 @@ impl ImmuneState {
     }
 
     pub fn list_honeytokens(&self) -> Vec<HoneyTokenRecord> {
-        self.honey_tokens.iter().map(|e| e.value().clone()).collect()
+        self.honey_tokens
+            .iter()
+            .map(|e| e.value().clone())
+            .collect()
     }
 }
 
@@ -596,6 +641,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn explicit_destination_survives_repeated_recovery_commands() {
+        let state = ImmuneState::new(
+            ProtectedNetworks::default(),
+            Arc::new(ForensicLedger::in_memory(None)),
+            CleanLaneSigner::random(),
+        );
+        assert!(state.select_cell(ActiveCell::Green, "verified standby"));
+        assert!(!state.select_cell(ActiveCell::Green, "repeat"));
+        assert!(!state.promote_ready_green("concurrent signal"));
+        assert_eq!(state.active_cell(), ActiveCell::Green);
+        assert!(state.select_cell(ActiveCell::Blue, "verified restoration"));
+        assert!(!state.select_cell(ActiveCell::Blue, "repeat"));
+        assert_eq!(state.active_cell(), ActiveCell::Blue);
+        assert_eq!(state.ledger.len(), 2);
+        assert!(state.ledger.verify_chain().valid);
+    }
+
+    #[test]
     fn self_lockout_immunity_refuses_loopback_and_tailscale_bans_and_cidrs() {
         let ledger = Arc::new(ForensicLedger::in_memory(None));
         let state = ImmuneState::new(
@@ -605,7 +668,13 @@ mod tests {
         );
 
         assert!(!state.quarantine_ip("127.0.0.1", QuarantineAction::DropEdge, "test", 100, 600));
-        assert!(!state.quarantine_ip("100.72.14.8", QuarantineAction::ShuntToDecoy, "test", 100, 600));
+        assert!(!state.quarantine_ip(
+            "100.72.14.8",
+            QuarantineAction::ShuntToDecoy,
+            "test",
+            100,
+            600
+        ));
 
         // Poisoned CIDR feed trying to block 0.0.0.0/0 or 100.64.0.0/10 is rejected automatically!
         let loaded = state.load_blocked_cidrs(vec![

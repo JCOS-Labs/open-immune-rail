@@ -10,7 +10,7 @@ env:
 
 jobs:
   test-and-simulate:
-    name: Rust Suite & 7-Stage Live Cyber Simulation (${{ matrix.os }})
+    name: Rust tests and local recovery checks (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -21,6 +21,20 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run full workspace unit & integration tests
-        run: cargo test --workspace
-      - name: Execute 7-stage live zero-downtime attack simulation
-        run: cargo run --bin immune-rail -- demo
+        run: cargo test --workspace --all-targets --locked
+      - name: Run local defensive scenarios in debug mode
+        run: cargo run --locked --bin immune-rail -- demo
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify optimized builds, continuity and rollback detection
+        run: |
+          cargo build --locked --release --bin immune-rail
+          cargo build --locked --release -p immune-router --example continuity
+          python examples/verify_local.py
+      - name: Build local-only Docker example
+        if: runner.os == 'Linux'
+        run: |
+          docker compose -f docker-compose.quickstart.yml config --quiet
+          docker build -f docker/Dockerfile.decoy --tag open-immune-rail:ci .
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true open-immune-rail:ci demo

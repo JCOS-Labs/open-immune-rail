@@ -45,7 +45,7 @@ impl ImmuneCommandRegistry {
         vec![
             ToolDescriptor {
                 name: "immune.status".into(),
-                description: "Return live immune system status: active Blue/Green cell, real-time metrics, YARA-X rule count, quarantined IPs, dynamic antigens, split routes, honey-tokens, and Triple-PQC forensic chain validity.".into(),
+                description: "Return live immune system status: active Blue/Green cell, real-time metrics, YARA-X rule count, quarantined IPs, dynamic antigens, split routes, honey-tokens, and local ledger verification.".into(),
                 input_schema: json!({"type": "object", "properties": {}}),
             },
             ToolDescriptor {
@@ -64,7 +64,7 @@ impl ImmuneCommandRegistry {
             },
             ToolDescriptor {
                 name: "immune.upsert_antigen".into(),
-                description: "Inject a custom live HTTP runtime antigen pattern into `immune-router` with zero downtime or restart.".into(),
+                description: "Inject a custom live HTTP runtime antigen pattern into `immune-router` without a process restart.".into(),
                 input_schema: json!({
                     "type": "object",
                     "required": ["id", "pattern"],
@@ -78,7 +78,7 @@ impl ImmuneCommandRegistry {
             },
             ToolDescriptor {
                 name: "immune.inspect_request".into(),
-                description: "Run <50 us inline RASP + zero-day velocity + live antigen inspection on a request context and return zero-downtime routing verdict.".into(),
+                description: "Evaluate a request and update the live detector state. Can trigger quarantine.".into(),
                 input_schema: json!({
                     "type": "object",
                     "required": ["source_ip", "method", "path"],
@@ -147,7 +147,7 @@ impl ImmuneCommandRegistry {
             },
             ToolDescriptor {
                 name: "immune.quarantine_ip".into(),
-                description: "Quarantine a hostile IP to SHUNT_TO_DECOY or DROP_EDGE (refuses protected loopback/Tailscale IPs via hard self-lockout immunity).".into(),
+                description: "Quarantine a hostile IP to SHUNT_TO_DECOY or DROP_EDGE (refuses protected loopback/Tailscale IPs under local policy).".into(),
                 input_schema: json!({
                     "type": "object",
                     "required": ["ip", "reason"],
@@ -170,7 +170,7 @@ impl ImmuneCommandRegistry {
             },
             ToolDescriptor {
                 name: "immune.split_route".into(),
-                description: "Surgically isolate ONLY an attacked public route prefix into decoy shunting while keeping authenticated clean-lane callers, Tailscale operators, and all other routes 100% live.".into(),
+                description: "Divert guest traffic for a route prefix. Signed lane credentials and protected networks receive separate treatment.".into(),
                 input_schema: json!({
                     "type": "object",
                     "required": ["route_prefix", "reason"],
@@ -192,11 +192,11 @@ impl ImmuneCommandRegistry {
             },
             ToolDescriptor {
                 name: "immune.failover_cell".into(),
-                description: "Atomically switch the active clean production cell between BLUE and GREEN (<1 ms cutover).".into(),
+                description: "Privileged override. Select a verified destination explicitly. This skips readiness checks. Repeating the same target leaves it active.".into(),
                 input_schema: json!({
                     "type": "object",
-                    "required": ["reason"],
-                    "properties": {"reason": {"type": "string"}}
+                    "required": ["target", "reason"],
+                    "properties": {"target": {"type": "string", "enum":["BLUE","GREEN"]}, "reason": {"type": "string","minLength":1}}
                 }),
             },
             ToolDescriptor {
@@ -213,7 +213,7 @@ impl ImmuneCommandRegistry {
             },
             ToolDescriptor {
                 name: "immune.verify_chain".into(),
-                description: "Cryptographically verify every SHA-256 hash link and Triple-PQC signature (Ed25519 + ML-DSA-65 FIPS 204 + SLH-DSA-SHA2-128f FIPS 205) in the forensic ledger.".into(),
+                description: "Cryptographically verify every SHA-256 hash link and three signatures (Ed25519 + ML-DSA-65 FIPS 204 + SLH-DSA-SHA2-128f FIPS 205) in the forensic ledger.".into(),
                 input_schema: json!({"type": "object", "properties": {}}),
             },
         ]
@@ -238,9 +238,8 @@ impl ImmuneCommandRegistry {
             "immune.sync_intel" => {
                 let intel = self.intel.clone();
                 let state = self.state.clone();
-                let report = run_async_blocking(async move {
-                    intel.sync_all_live_feeds(&state).await
-                })?;
+                let report =
+                    run_async_blocking(async move { intel.sync_all_live_feeds(&state).await })?;
                 Ok(serde_json::to_value(report)?)
             }
             "immune.audit_deps" => {
@@ -271,10 +270,7 @@ impl ImmuneCommandRegistry {
                     .get("cve_or_ref")
                     .and_then(Value::as_str)
                     .unwrap_or("operator_custom");
-                let score = args
-                    .get("score")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(95) as u32;
+                let score = args.get("score").and_then(Value::as_u64).unwrap_or(95) as u32;
                 let inserted = self
                     .state
                     .upsert_antigen(id, "operator", cve, pattern, score);
@@ -439,8 +435,14 @@ impl ImmuneCommandRegistry {
                     .get("reason")
                     .and_then(Value::as_str)
                     .context("missing required string 'reason'")?;
-                let active = self.state.failover_cell(reason);
-                Ok(json!({ "active_cell": active, "reason": reason }))
+                anyhow::ensure!(!reason.trim().is_empty(), "provide a reason");
+                let target: immune_core::ActiveCell =
+                    serde_json::from_value(args["target"].clone())
+                        .context("explicit target BLUE or GREEN required")?;
+                let changed = self.state.select_cell(target, reason);
+                Ok(
+                    json!({ "active_cell": self.state.active_cell(), "target":target, "changed":changed, "reason": reason }),
+                )
             }
             "immune.issue_clean_lane_token" => {
                 let subject = args

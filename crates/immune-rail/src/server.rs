@@ -37,12 +37,54 @@ pub fn current_binary_sha256() -> Option<String> {
         .clone()
 }
 
-pub fn build_control_router(registry: Arc<ImmuneCommandRegistry>) -> Router {
+pub fn control_secret() -> anyhow::Result<String> {
+    let token = std::env::var("OIR_CONTROL_TOKEN").unwrap_or_default();
+    anyhow::ensure!(
+        token.len() >= 32 && token.bytes().all(|b| b.is_ascii_graphic()),
+        "set OIR_CONTROL_TOKEN to a random secret of at least 32 printable characters"
+    );
+    Ok(token)
+}
+
+pub fn local_bind(address: &str) -> anyhow::Result<std::net::SocketAddr> {
+    let addr = address.parse::<std::net::SocketAddr>()?;
+    anyhow::ensure!(
+        addr.ip().is_loopback(),
+        "control and trusted local connections require a loopback address"
+    );
+    Ok(addr)
+}
+
+async fn authorize(
+    State(expected): State<[u8; 32]>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    use subtle::ConstantTimeEq;
+    let Some(bearer) = req
+        .headers()
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+    else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let actual: [u8; 32] = Sha256::digest(bearer.as_bytes()).into();
+    if !bool::from(actual.ct_eq(&expected)) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    next.run(req).await
+}
+
+pub fn build_control_router(registry: Arc<ImmuneCommandRegistry>, secret: &str) -> Router {
+    let digest: [u8; 32] = Sha256::digest(secret.as_bytes()).into();
     Router::new()
         .route("/health", get(health_handler))
         .route("/tools", get(list_tools_handler))
         .route("/tools/{name}", post(invoke_tool_handler))
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
+        .layer(axum::middleware::from_fn_with_state(digest, authorize))
         .with_state(registry)
 }
 
@@ -50,13 +92,14 @@ async fn health_handler(State(reg): State<Arc<ImmuneCommandRegistry>>) -> Json<V
     let t0 = Instant::now();
     let chain = reg.state.ledger.verify_chain();
     Json(json!({
-        "status": "healthy",
+        "status": if chain.valid { "healthy" } else { "invalid_ledger" },
         "service": "open-immune-rail",
         "version": env!("CARGO_PKG_VERSION"),
         "active_cell": reg.state.active_cell(),
         "yara_rule_count": reg.av.rule_count(),
         "tool_count": reg.descriptors().len(),
         "forensic_chain_valid": chain.valid,
+        "checkpoint": reg.state.ledger.checkpoint(),
         "binary_sha256": current_binary_sha256(),
         "elapsed_ms": (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0,
     }))
@@ -84,10 +127,8 @@ async fn invoke_tool_handler(
 
     let reg_worker = Arc::clone(&reg);
     let resolved_worker = resolved.clone();
-    let join_res = tokio::task::spawn_blocking(move || {
-        reg_worker.execute(&resolved_worker, &payload)
-    })
-    .await;
+    let join_res =
+        tokio::task::spawn_blocking(move || reg_worker.execute(&resolved_worker, &payload)).await;
 
     let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
     let bin_sha = current_binary_sha256();
@@ -122,5 +163,50 @@ async fn invoke_tool_handler(
                 "error": format!("worker panic: {join_err}"),
             })),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn control_requires_loopback_and_token() {
+        assert!(local_bind("0.0.0.0:8797").is_err());
+        assert!(local_bind("[::]:8797").is_err());
+        assert!(local_bind("[::1]:8797").is_ok());
+        let (state, av) = crate::build_core_services(None, None).unwrap();
+        let app = build_control_router(
+            Arc::new(ImmuneCommandRegistry::new(state, av)),
+            "synthetic-test-only",
+        );
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", socket.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for path in ["/health", "/tools", "/tools/immune_status"] {
+            let r = if path.ends_with("status") {
+                client.post(format!("{url}{path}"))
+            } else {
+                client.get(format!("{url}{path}"))
+            };
+            assert_eq!(r.send().await.unwrap().status(), 401);
+        }
+        let r = client.get(format!("{url}/health"));
+        assert_eq!(
+            r.try_clone()
+                .unwrap()
+                .bearer_auth("wrong")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+        let response = r.bearer_auth("synthetic-test-only").send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["checkpoint"]["event_count"],
+            0
+        );
     }
 }

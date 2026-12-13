@@ -1,0 +1,144 @@
+{
+  "schema": "oir.local_checks.v1",
+  "at_utc": "2026-12-13T19:12:57.453843+00:00",
+  "sha256": {
+    "immune-rail.exe": "71684cdb55e198318ae76931693f642e32a83180b2ed1ec18c47445bae08dc3f",
+    "continuity.exe": "6b42fb48b12aadfd41d6d7844f40ec0622c22973907975eeba7fb01f9e3bf0a0"
+  },
+  "temporary_ledger": {
+    "prefix_accepted": true,
+    "overwrite_refused": true,
+    "rollback_refused": true
+  },
+  "operator_override": {
+    "ambiguous_request_refused": true,
+    "retry_unchanged": true,
+    "return_to_blue": true
+  },
+  "continuity": {
+    "environment": "synthetic loopback only",
+    "forensic_events": 2,
+    "head_hash": "8449e2a264f85a6868a4f25c8a7e0337adec8b757e8b69f6815c12336a4252fe",
+    "observed_once": 48,
+    "schema": "oir.continuity.v1",
+    "stages": [
+      {
+        "diversions": 0,
+        "rounds": 12,
+        "stage": "direct",
+        "three_request_round_us": [
+          111,
+          122,
+          123,
+          124,
+          125,
+          125,
+          138,
+          140,
+          155,
+          179,
+          199,
+          1489
+        ],
+        "transition_us": 0,
+        "round_us_nearest_rank": {
+          "p50": 125,
+          "p95": 1489,
+          "p99": 1489
+        }
+      },
+      {
+        "diversions": 0,
+        "rounds": 12,
+        "stage": "normal",
+        "three_request_round_us": [
+          195,
+          216,
+          220,
+          226,
+          236,
+          241,
+          251,
+          255,
+          278,
+          292,
+          337,
+          1380
+        ],
+        "transition_us": 0,
+        "round_us_nearest_rank": {
+          "p50": 241,
+          "p95": 1380,
+          "p99": 1380
+        }
+      },
+      {
+        "diversions": 12,
+        "rounds": 12,
+        "stage": "split",
+        "three_request_round_us": [
+          219,
+          221,
+          236,
+          250,
+          250,
+          253,
+          256,
+          272,
+          282,
+          288,
+          342,
+          495
+        ],
+        "transition_us": 8717,
+        "round_us_nearest_rank": {
+          "p50": 253,
+          "p95": 495,
+          "p99": 495
+        }
+      },
+      {
+        "diversions": 0,
+        "rounds": 12,
+        "stage": "restored",
+        "three_request_round_us": [
+          213,
+          222,
+          244,
+          247,
+          247,
+          252,
+          259,
+          266,
+          273,
+          284,
+          304,
+          454
+        ],
+        "transition_us": 8516,
+        "round_us_nearest_rank": {
+          "p50": 252,
+          "p95": 454,
+          "p99": 454
+        }
+      }
+    ],
+    "unauthorized_writes": 0,
+    "unchanged_reads": 48
+  },
+  "two_request_recovery_ms": {
+    "samples": [
+      27.19,
+      25.71,
+      26.75,
+      25.98,
+      27.7,
+      28.36,
+      26.61,
+      26.21,
+      27.45,
+      26.96
+    ],
+    "median": 26.855
+  }
+}

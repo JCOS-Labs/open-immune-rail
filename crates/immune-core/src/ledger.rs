@@ -55,6 +55,16 @@ pub struct ChainVerificationReport {
     pub failure_reason: Option<String>,
 }
 
+/// Retain this on an independent trusted system. It authenticates a prefix,
+/// including the expected signer set, even as newer events are appended.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LedgerCheckpoint {
+    pub signers: TriplePublicKeys,
+    pub event_count: usize,
+    pub head_hash: String,
+}
+
 struct LedgerInner {
     db: Option<Database>,
     memory: Vec<ForensicEvent>,
@@ -73,8 +83,9 @@ impl ForensicLedger {
         {
             std::fs::create_dir_all(parent)?;
         }
-        let db = Database::create(path)
-            .with_context(|| format!("failed to open redb forensic ledger at {}", path.display()))?;
+        let db = Database::create(path).with_context(|| {
+            format!("failed to open redb forensic ledger at {}", path.display())
+        })?;
 
         let mut memory = Vec::new();
         {
@@ -87,8 +98,12 @@ impl ForensicLedger {
             let read_txn = db.begin_read()?;
             let table = read_txn.open_table(EVENTS_TABLE)?;
             for item in table.iter()? {
-                let (_k, v) = item?;
+                let (key, v) = item?;
                 let ev: ForensicEvent = serde_json::from_str(v.value())?;
+                anyhow::ensure!(
+                    key.value() == ev.seq,
+                    "ledger storage index disagrees with event"
+                );
                 memory.push(ev);
             }
         }
@@ -97,10 +112,20 @@ impl ForensicLedger {
             Some(k) => k,
             None => {
                 let kr_path = path.with_extension("keyring.json");
+                anyhow::ensure!(
+                    memory.is_empty() || kr_path.is_file(),
+                    "ledger contains events but the signing keys are missing"
+                );
                 TripleKeyring::load_or_create(&kr_path)?
             }
         };
 
+        let report = verify_events(&memory, &kr.public_keys());
+        anyhow::ensure!(
+            report.valid,
+            "ledger integrity failure: {:?}",
+            report.failure_reason
+        );
         Ok(Self {
             inner: Mutex::new(LedgerInner {
                 db: Some(db),
@@ -201,27 +226,81 @@ impl ForensicLedger {
     }
 
     pub fn len(&self) -> usize {
-        self.inner.lock().expect("ledger lock poisoned").memory.len()
+        self.inner
+            .lock()
+            .expect("ledger lock poisoned")
+            .memory
+            .len()
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
+    pub fn checkpoint(&self) -> LedgerCheckpoint {
+        let g = self.inner.lock().expect("ledger lock poisoned");
+        LedgerCheckpoint {
+            signers: g.keyring.public_keys(),
+            event_count: g.memory.len(),
+            head_hash: g
+                .memory
+                .last()
+                .map(|ev| ev.event_hash.clone())
+                .unwrap_or_else(|| GENESIS_HASH.into()),
+        }
+    }
+
+    /// Opening a durable ledger already verifies signatures and link continuity.
+    /// This independent reference also detects a valid but shorter replacement.
+    pub fn require_checkpoint(&self, pin: &LedgerCheckpoint) -> Result<()> {
+        let g = self.inner.lock().expect("ledger lock poisoned");
+        anyhow::ensure!(
+            pin.signers == g.keyring.public_keys(),
+            "ledger signer set differs from checkpoint"
+        );
+        anyhow::ensure!(
+            g.memory.len() >= pin.event_count,
+            "ledger shorter than trusted checkpoint"
+        );
+        let actual = if pin.event_count == 0 {
+            GENESIS_HASH
+        } else {
+            g.memory[pin.event_count - 1].event_hash.as_str()
+        };
+        anyhow::ensure!(
+            actual == pin.head_hash,
+            "ledger history differs from checkpoint"
+        );
+        Ok(())
+    }
+
     /// Verify every SHA-256 hash link AND all three cryptographic signatures on every event.
     pub fn verify_chain(&self) -> ChainVerificationReport {
         let guard = self.inner.lock().expect("ledger lock poisoned");
-        let ed_pub = guard.keyring.public_keys().ed25519_pub_hex;
-        verify_events(&guard.memory, &ed_pub)
+        verify_events(&guard.memory, &guard.keyring.public_keys())
     }
 }
 
-pub fn verify_events(events: &[ForensicEvent], default_ed_pub: &str) -> ChainVerificationReport {
+pub fn verify_events(
+    events: &[ForensicEvent],
+    trusted: &TriplePublicKeys,
+) -> ChainVerificationReport {
+    let default_ed_pub = trusted.ed25519_pub_hex.as_str();
     const SUITE: &str = "Ed25519+ML-DSA-65(FIPS204)+SLH-DSA-SHA2-128f(FIPS205)";
     let mut expected_prev = GENESIS_HASH.to_string();
     let mut expected_seq = 1u64;
 
     for ev in events {
+        if ev.signers != *trusted {
+            return ChainVerificationReport {
+                valid: false,
+                crypto_suite: SUITE.into(),
+                event_count: events.len(),
+                head_hash: expected_prev,
+                ed25519_pub_hex: default_ed_pub.into(),
+                failure_reason: Some(format!("untrusted signer set at seq {}", ev.seq)),
+            };
+        }
         if ev.seq != expected_seq {
             return ChainVerificationReport {
                 valid: false,
@@ -229,7 +308,10 @@ pub fn verify_events(events: &[ForensicEvent], default_ed_pub: &str) -> ChainVer
                 event_count: events.len(),
                 head_hash: expected_prev,
                 ed25519_pub_hex: default_ed_pub.into(),
-                failure_reason: Some(format!("sequence gap: expected {}, got {}", expected_seq, ev.seq)),
+                failure_reason: Some(format!(
+                    "sequence gap: expected {}, got {}",
+                    expected_seq, ev.seq
+                )),
             };
         }
         if ev.prev_hash != expected_prev {
@@ -278,18 +360,18 @@ pub fn verify_events(events: &[ForensicEvent], default_ed_pub: &str) -> ChainVer
                 failure_reason: Some(format!("event_hash tampered at seq {}", ev.seq)),
             };
         }
-        if let Err(err) = verify_triple_signature(
-            ev.event_hash.as_bytes(),
-            &ev.signatures,
-            &ev.signers,
-        ) {
+        if let Err(err) = verify_triple_signature(ev.event_hash.as_bytes(), &ev.signatures, trusted)
+        {
             return ChainVerificationReport {
                 valid: false,
                 crypto_suite: SUITE.into(),
                 event_count: events.len(),
                 head_hash: expected_prev,
                 ed25519_pub_hex: default_ed_pub.into(),
-                failure_reason: Some(format!("triple PQC signature failure at seq {}: {err}", ev.seq)),
+                failure_reason: Some(format!(
+                    "triple PQC signature failure at seq {}: {err}",
+                    ev.seq
+                )),
             };
         }
 
@@ -342,6 +424,38 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn persistent_reopen_preserves_checkpoint_and_rejects_missing_keys() {
+        let dir = std::env::temp_dir().join(format!(
+            "oir-ledger-test-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_micros()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let db = dir.join("events.redb");
+        let key = db.with_extension("keyring.json");
+        let first = {
+            let ledger = ForensicLedger::open(&db, None).unwrap();
+            ledger
+                .append("A", Severity::Info, None, None, "first", json!({}))
+                .unwrap();
+            ledger.checkpoint()
+        };
+        {
+            let ledger = ForensicLedger::open(&db, None).unwrap();
+            ledger
+                .append("B", Severity::Info, None, None, "second", json!({}))
+                .unwrap();
+            ledger.require_checkpoint(&first).unwrap();
+            assert_eq!(ledger.checkpoint().event_count, 2);
+        }
+        std::fs::remove_file(&key).unwrap();
+        assert!(ForensicLedger::open(&db, None).is_err());
+        assert!(!key.exists());
+        std::fs::remove_file(db).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn hash_chain_verifies_triple_pqc_and_detects_tampering() {
         let ledger = ForensicLedger::in_memory(None);
         ledger
@@ -371,10 +485,27 @@ mod tests {
         assert!(report.crypto_suite.contains("FIPS205"));
         assert_eq!(report.event_count, 2);
 
+        let mut pin = ledger.checkpoint();
+        ledger.require_checkpoint(&pin).unwrap();
+        pin.event_count += 1;
+        assert!(ledger.require_checkpoint(&pin).is_err());
+        pin.event_count -= 1;
+        pin.head_hash.clear();
+        assert!(ledger.require_checkpoint(&pin).is_err());
+        pin = ledger.checkpoint();
+        pin.signers.ed25519_pub_hex.clear();
+        assert!(ledger.require_checkpoint(&pin).is_err());
+
         let mut events = ledger.recent(10);
         events.reverse();
+        let mut wrong = ledger.public_keys();
+        wrong.ml_dsa_65_pub_b64.clear();
+        assert!(!verify_events(&events, &wrong).valid);
+        let mut wrong = ledger.public_keys();
+        wrong.slh_dsa_128f_pub_b64.clear();
+        assert!(!verify_events(&events, &wrong).valid);
         events[0].action_taken = "ALLOW".into();
-        let bad = verify_events(&events, &ledger.public_keys().ed25519_pub_hex);
+        let bad = verify_events(&events, &ledger.public_keys());
         assert!(!bad.valid);
         assert!(bad.failure_reason.unwrap().contains("tampered"));
     }

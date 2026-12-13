@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "Zero-downtime Rust cyber immune system: real-time YARA-X runtime antivirus, live CISA KEV/OSV antigen feeds, cognitive Mirage decoy labyrinth, outbound exfiltration breaker, surgical route splitting, FIPS 204/205 PQC forensics, and MCP control plane."
+description = "Local defensive proxy, incident rehearsal and host monitoring."
 
 [[bin]]
 name = "immune-rail"
@@ -28,4 +28,5 @@ reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+subtle = "2.6"
 tokio.workspace = true
