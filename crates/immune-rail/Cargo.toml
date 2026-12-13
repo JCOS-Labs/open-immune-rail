@@ -1,0 +1,27 @@
+[package]
+name = "immune-rail"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Zero-downtime Rust cyber immune system: real-time YARA-X runtime antivirus, dynamic IP/JA4 quarantine, surgical per-route decoy splitting, Blue/Green cell failover, and MCP control plane."
+
+[[bin]]
+name = "immune-rail"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+chrono.workspace = true
+clap.workspace = true
+hex.workspace = true
+immune-av = { path = "../immune-av" }
+immune-core = { path = "../immune-core" }
+immune-decoy = { path = "../immune-decoy" }
+immune-router = { path = "../immune-router" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true

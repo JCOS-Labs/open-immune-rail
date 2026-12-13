@@ -1,0 +1,187 @@
+//! Zero-downtime live HTTP reverse proxy steering traffic between
+//! Blue/Green clean production cells and the dedicated air-gapped Decoy node.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::extract::{ConnectInfo, Request, State};
+use axum::http::{HeaderName, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::any;
+use axum::Router;
+
+use immune_core::state::CLEAN_LANE_HEADER;
+use immune_core::{ActiveCell, ThreatVerdict};
+
+use crate::inspect::{InspectEngine, RequestContext};
+
+#[derive(Debug, Clone)]
+pub struct ProxyUpstreams {
+    pub blue_url: String,
+    pub green_url: String,
+    pub decoy_url: String,
+    /// When `true`, trust `X-Forwarded-For` from an upstream trusted reverse proxy (e.g., Caddy).
+    pub trust_forwarded_for: bool,
+}
+
+#[derive(Clone)]
+struct ProxyState {
+    engine: Arc<InspectEngine>,
+    upstreams: ProxyUpstreams,
+    client: reqwest::Client,
+}
+
+/// Build an Axum zero-downtime immune reverse proxy router.
+pub fn build_immune_proxy_router(engine: Arc<InspectEngine>, upstreams: ProxyUpstreams) -> Router {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("reqwest client builds");
+    let state = ProxyState {
+        engine,
+        upstreams,
+        client,
+    };
+    Router::new()
+        .fallback(any(proxy_handler))
+        .with_state(state)
+}
+
+async fn proxy_handler(
+    State(state): State<ProxyState>,
+    req: Request,
+) -> Response {
+    let peer_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0.ip().to_string())
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+
+    let source_ip = if state.upstreams.trust_forwarded_for {
+        req.headers()
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(peer_ip)
+    } else {
+        peer_ip
+    };
+
+    let method = req.method().clone();
+    let uri = req.uri().clone();
+    let path = uri.path().to_string();
+    let query = uri.query().unwrap_or("").to_string();
+    let headers = req.headers().clone();
+
+    let user_agent = headers
+        .get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let ja4 = headers
+        .get("x-ja4-fingerprint")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let authorization = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let clean_lane_token = headers
+        .get(CLEAN_LANE_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
+    let body_bytes = match axum::body::to_bytes(req.into_body(), 16 * 1024 * 1024).await {
+        Ok(b) => b,
+        Err(_) => return (StatusCode::PAYLOAD_TOO_LARGE, "Body exceeds limit").into_response(),
+    };
+    let preview_len = body_bytes.len().min(4096);
+    let body_preview = String::from_utf8_lossy(&body_bytes[..preview_len]).to_string();
+
+    let verdict = state.engine.evaluate(&RequestContext {
+        source_ip: source_ip.clone(),
+        method: method.as_str().to_string(),
+        path: path.clone(),
+        query: query.clone(),
+        user_agent,
+        ja4,
+        authorization,
+        clean_lane_token,
+        body_preview,
+    });
+
+    let (target_base, lane_label) = match verdict {
+        ThreatVerdict::DropEdge { reason, .. } => {
+            return (
+                StatusCode::FORBIDDEN,
+                format!("Blocked by open-immune-rail ({reason})\n"),
+            )
+                .into_response();
+        }
+        ThreatVerdict::ShuntToDecoy { .. } => (&state.upstreams.decoy_url, "DECOY_QUARANTINE"),
+        ThreatVerdict::Allow {
+            cell: ActiveCell::Blue,
+            ..
+        } => (&state.upstreams.blue_url, "CLEAN_BLUE"),
+        ThreatVerdict::Allow {
+            cell: ActiveCell::Green,
+            ..
+        } => (&state.upstreams.green_url, "CLEAN_GREEN"),
+    };
+
+    let target_url = if query.is_empty() {
+        format!("{}{}", target_base.trim_end_matches('/'), path)
+    } else {
+        format!("{}{}?{}", target_base.trim_end_matches('/'), path, query)
+    };
+
+    let Ok(req_method) = reqwest::Method::from_bytes(method.as_str().as_bytes()) else {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    };
+    let mut outbound = state.client.request(req_method, &target_url);
+    for (k, v) in &headers {
+        if k.as_str().eq_ignore_ascii_case("host")
+            || k.as_str().eq_ignore_ascii_case("content-length")
+        {
+            continue;
+        }
+        if let Ok(val) = v.to_str() {
+            outbound = outbound.header(k.as_str(), val);
+        }
+    }
+    outbound = outbound
+        .header("x-oir-source-ip", &source_ip)
+        .header("x-oir-lane", lane_label)
+        .body(body_bytes);
+
+    match outbound.send().await {
+        Ok(upstream_resp) => {
+            let status = StatusCode::from_u16(upstream_resp.status().as_u16())
+                .unwrap_or(StatusCode::BAD_GATEWAY);
+            let resp_headers = upstream_resp.headers().clone();
+            let resp_body = upstream_resp.bytes().await.unwrap_or_default();
+
+            let mut builder = Response::builder().status(status);
+            for (k, v) in &resp_headers {
+                if let (Ok(hn), Ok(hv)) = (
+                    HeaderName::from_bytes(k.as_str().as_bytes()),
+                    HeaderValue::from_bytes(v.as_bytes()),
+                ) {
+                    builder = builder.header(hn, hv);
+                }
+            }
+            builder = builder.header("x-oir-lane", lane_label);
+            builder
+                .body(Body::from(resp_body))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            format!("Upstream cell unreachable ({lane_label}): {err}"),
+        )
+            .into_response(),
+    }
+}

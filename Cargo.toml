@@ -1,0 +1,42 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/immune-core",
+    "crates/immune-av",
+    "crates/immune-decoy",
+    "crates/immune-router",
+    "crates/immune-rail",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/JCOS-Labs/open-immune-rail"
+authors = ["JCOS Labs"]
+
+[workspace.dependencies]
+anyhow = "1.0"
+axum = "0.8"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive"] }
+dashmap = "6.1"
+ed25519-dalek = { version = "2.1", features = ["rand_core", "pkcs8"] }
+hex = "0.4"
+hmac = "0.12"
+ipnet = "2.12"
+rand_core = { version = "0.6", features = ["getrandom"] }
+redb = "2.4"
+regex = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["native-tls", "json"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "net", "io-std", "io-util", "sync", "signal", "time"] }
+walkdir = "2.5"
+yara-x = "1.25"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
