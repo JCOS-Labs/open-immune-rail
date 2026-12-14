@@ -38,6 +38,8 @@ pub const OUTBOUND_SECRET_MARKERS: &[(&str, &str)] = &[
     ("-----begin rsa private key-----", "pem_rsa_private_key"),
     ("-----begin ec private key-----", "pem_ec_private_key"),
     ("-----begin openssh private key-----", "openssh_private_key"),
+    ("-----begin pgp private key block-----", "pgp_private_key"),
+    ("ls0tls1crudjti", "base64_encoded_pem_header"),
     ("database_url=postgres", "env_database_dsn"),
     ("jwt_secret=", "env_jwt_secret"),
     ("aws_secret_access_key", "aws_secret_key"),
@@ -345,13 +347,34 @@ impl InspectEngine {
         if lower.ends_with(".js")
             || lower.ends_with(".css")
             || lower.ends_with(".png")
+            || lower.ends_with(".jpg")
+            || lower.ends_with(".jpeg")
+            || lower.ends_with(".webp")
+            || lower.ends_with(".gif")
+            || lower.ends_with(".ico")
             || lower.ends_with(".svg")
+            || lower.ends_with(".woff")
             || lower.ends_with(".woff2")
+            || lower.ends_with(".ttf")
+            || lower.ends_with(".map")
         {
             return false;
         }
         let window = Duration::from_secs(self.config.ip_exploration_window_secs.max(5));
         let now = Instant::now();
+        if self.ip_exploration.len() >= 16_384 {
+            self.ip_exploration
+                .retain(|_, v| now.duration_since(v.started_at) <= window);
+            if self.ip_exploration.len() >= 16_384
+                && let Some(oldest) = self
+                    .ip_exploration
+                    .iter()
+                    .min_by_key(|e| e.started_at)
+                    .map(|e| e.key().clone())
+            {
+                self.ip_exploration.remove(&oldest);
+            }
+        }
         let norm = operation_shape(path);
         let mut entry = self
             .ip_exploration
@@ -372,6 +395,19 @@ impl InspectEngine {
         let route_key = normalize_route_prefix(path);
         let window = Duration::from_secs(self.config.route_window_secs.max(10));
         let now = Instant::now();
+        if self.route_bursts.len() >= 4_096 {
+            self.route_bursts
+                .retain(|_, v| now.duration_since(v.started_at) <= window);
+            if self.route_bursts.len() >= 4_096
+                && let Some(oldest) = self
+                    .route_bursts
+                    .iter()
+                    .min_by_key(|e| e.started_at)
+                    .map(|e| e.key().clone())
+            {
+                self.route_bursts.remove(&oldest);
+            }
+        }
 
         let should_split = {
             let mut entry = self

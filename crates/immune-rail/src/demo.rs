@@ -109,6 +109,9 @@ pub async fn run_live_demo() -> Result<Value> {
             trust_forwarded_for: true,
             observe_only: false,
             standby_health_path: Some("/health".into()),
+            expose_debug_headers: true,
+            embedded_decoy_delay_ms: 0,
+            ..Default::default()
         },
     );
     let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -167,7 +170,7 @@ pub async fn run_live_demo() -> Result<Value> {
         .trim()
         .to_string();
     ensure!(
-        token.starts_with("oir_canary_sk_"),
+        token.starts_with("sk_live_v2_"),
         "Stage 2 expected honey-token"
     );
     println!(

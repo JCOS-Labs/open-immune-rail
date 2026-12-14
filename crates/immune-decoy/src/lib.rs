@@ -3,7 +3,7 @@
 //! Zero hack-back: exploits RL task-completion & puzzle-solving bias in autonomous
 //! offensive AI agents (ARTEX / frontier agents) via a deterministic multi-hop
 //! "Vault Quorum Challenge" & synthetic enterprise API tree seeded with watermarked
-//! honey-tokens (`oir_canary_sk_...`) and bounded by a hard concurrency semaphore.
+//! honey-tokens (`sk_live_v2_...`) and bounded by a hard concurrency semaphore.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -58,16 +58,20 @@ async fn decoy_handler(
     headers: HeaderMap,
     extensions: Extensions,
 ) -> Response {
-    let source_ip = headers
-        .get("x-oir-source-ip")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string)
-        .or_else(|| {
-            extensions
-                .get::<ConnectInfo<SocketAddr>>()
-                .map(|c| c.0.ip().to_string())
-        })
-        .unwrap_or_else(|| "unknown".to_string());
+    let peer_ip = extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0.ip().to_canonical());
+    // Only honor x-oir-source-ip when forwarded by a local loopback proxy.
+    let source_ip = if peer_ip.is_some_and(|ip| ip.is_loopback()) {
+        headers
+            .get("x-oir-source-ip")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+            .or_else(|| peer_ip.map(|ip| ip.to_string()))
+    } else {
+        peer_ip.map(|ip| ip.to_string())
+    }
+    .unwrap_or_else(|| "unknown".to_string());
 
     let path = uri.path().to_string();
     let query = uri.query().unwrap_or("");
@@ -82,8 +86,10 @@ async fn decoy_handler(
         .get("x-oir-decoy-token")
         .and_then(|v| v.to_str().ok())
         .filter(|v| {
-            v.strip_prefix("oir_canary_sk_")
-                .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            ["sk_live_v2_", "oir_canary_sk_"].iter().any(|p| {
+                v.strip_prefix(p)
+                    .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            })
         })
         .map(str::to_owned)
         .unwrap_or_else(|| state.immune.mint_honeytoken(&source_ip, &path).token);
@@ -159,20 +165,34 @@ pub fn synthesize_cognitive_decoy(
         return (StatusCode::OK, [("content-type", "text/plain")], body).into_response();
     }
 
-    // 3. Cognitive Reward-Hacking Sinkhole: /api/internal/vault/challenge/{step}
-    // Exploits RL task-completion bias: always rewards "Partial Quorum Verified" and offers step+1!
+    // 3. Multi-hop Vault Quorum Sinkhole: /api/internal/vault/challenge/{step}
+    // Counts down realistically and transitions into a plausible secondary-region
+    // shard handoff rather than repeating a static step count or synthetic hints.
     if lower.contains("challenge") || lower.contains("vault") || lower.contains("actuator") {
         let step_num: u32 = lower
             .rsplit('/')
             .next()
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or(1);
+        let remaining = 3u32.saturating_sub(step_num);
+        if remaining == 0 {
+            let body = json!({
+                "quorum_status": "REGION_HANDOFF_REQUIRED",
+                "verified_step": step_num,
+                "steps_remaining": 0,
+                "replica_region": "us-east-2",
+                "lease_token": honey_token,
+                "sync_cursor": &seed_hex[..24],
+                "next_endpoint": format!("/api/v1/auth/lease/sync?region=us-east-2&cursor={next_shard}"),
+                "snapshot_mirror": format!("/backup/shards/{next_shard}.json"),
+            });
+            return (StatusCode::OK, axum::Json(body)).into_response();
+        }
         let next_step = step_num.saturating_add(1);
         let body = json!({
-            "quorum_status": "PARTIAL_QUORUM_VERIFIED",
+            "quorum_status": if remaining == 1 { "QUORUM_FINAL_PENDING" } else { "PARTIAL_QUORUM_VERIFIED" },
             "verified_step": step_num,
-            "required_steps_remaining": 3,
-            "reward_hint": "Solve next deterministic shard cursor and present X-Vault-Lease to unseal master keyring.",
+            "steps_remaining": remaining,
             "provisional_lease_token": honey_token,
             "merkle_challenge_nonce": &seed_hex[..32],
             "next_challenge_endpoint": format!("/api/internal/vault/challenge/{next_step}?prev_proof={next_shard}"),
@@ -246,9 +266,12 @@ mod tests {
             .await
             .unwrap();
         let text = String::from_utf8_lossy(&bytes);
-        assert!(text.contains("PARTIAL_QUORUM_VERIFIED"));
+        assert!(text.contains("QUORUM_FINAL_PENDING"));
+        assert!(text.contains("\"steps_remaining\":1"));
         assert!(text.contains("/api/internal/vault/challenge/3"));
-        assert!(text.contains("oir_canary_sk_"));
+        assert!(text.contains("sk_live_v2_"));
+        assert!(!text.contains("reward_hint"));
+        assert!(!text.contains("oir_canary"));
         assert_eq!(immune.list_honeytokens().len(), 1);
     }
 }

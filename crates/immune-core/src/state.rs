@@ -412,6 +412,18 @@ impl ImmuneState {
             created_at: now,
             expires_at: now + Duration::seconds(ttl_seconds.max(30)),
         };
+        if self.ip_quarantine.len() >= 16_384 {
+            self.ip_quarantine.retain(|_, v| v.expires_at > now);
+            if self.ip_quarantine.len() >= 16_384
+                && let Some(oldest) = self
+                    .ip_quarantine
+                    .iter()
+                    .min_by_key(|e| e.created_at)
+                    .map(|e| e.key().clone())
+            {
+                self.ip_quarantine.remove(&oldest);
+            }
+        }
         self.ip_quarantine.insert(ip.to_string(), entry);
         let _ = self.ledger.append(
             "IP_QUARANTINE",
@@ -462,6 +474,18 @@ impl ImmuneState {
         ttl_seconds: i64,
     ) {
         let now = Utc::now();
+        if self.ja4_quarantine.len() >= 16_384 {
+            self.ja4_quarantine.retain(|_, v| v.expires_at > now);
+            if self.ja4_quarantine.len() >= 16_384
+                && let Some(oldest) = self
+                    .ja4_quarantine
+                    .iter()
+                    .min_by_key(|e| e.created_at)
+                    .map(|e| e.key().clone())
+            {
+                self.ja4_quarantine.remove(&oldest);
+            }
+        }
         self.ja4_quarantine.insert(
             ja4.to_string(),
             QuarantineEntry {
@@ -555,7 +579,8 @@ impl ImmuneState {
     pub fn mint_honeytoken(&self, source_ip: &str, route: &str) -> HoneyTokenRecord {
         let mut nonce = [0u8; 16];
         OsRng.fill_bytes(&mut nonce);
-        let token = format!("oir_canary_sk_{}", hex::encode(nonce));
+        // Realistic API secret prefix (no "canary" or "oir" tell for LLM attackers).
+        let token = format!("sk_live_v2_{}", hex::encode(nonce));
         let rec = HoneyTokenRecord {
             token: token.clone(),
             issued_to_ip: source_ip.to_string(),
@@ -584,13 +609,14 @@ impl ImmuneState {
     pub fn detect_honeytoken_replay(&self, candidate: &str) -> Option<HoneyTokenRecord> {
         // Look up tokens in the candidate rather than scanning every token
         // ever issued for every normal customer request.
-        const PREFIX: &str = "oir_canary_sk_";
-        for (offset, _) in candidate.match_indices(PREFIX) {
-            if let Some(token) = candidate.get(offset..offset + PREFIX.len() + 32)
-                && let Some(mut entry) = self.honey_tokens.get_mut(token)
-            {
-                entry.replay_hits += 1;
-                return Some(entry.value().clone());
+        for prefix in ["sk_live_v2_", "oir_canary_sk_"] {
+            for (offset, _) in candidate.match_indices(prefix) {
+                if let Some(token) = candidate.get(offset..offset + prefix.len() + 32)
+                    && let Some(mut entry) = self.honey_tokens.get_mut(token)
+                {
+                    entry.replay_hits += 1;
+                    return Some(entry.value().clone());
+                }
             }
         }
         None

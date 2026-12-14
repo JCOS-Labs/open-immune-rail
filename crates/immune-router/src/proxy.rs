@@ -28,12 +28,38 @@ pub struct ProxyUpstreams {
     /// with zero extra setup, or pass an `http://...` URL to forward to an external
     /// separately deployed decoy service.
     pub decoy_url: String,
-    /// Only a local, exclusive gateway can assert one canonical client IP.
+    /// Only a local, exclusive gateway can assert one canonical client IP (and JA4).
     pub trust_forwarded_for: bool,
     /// Explicit opt-in for automatic Blue to Green recovery.
     pub standby_health_path: Option<String>,
     /// Offer only the local assessment endpoint. Never send requests to an origin.
     pub observe_only: bool,
+    /// Emit `x-oir-lane` debug headers and descriptive block bodies.
+    /// Defaults to `false` so external callers / AI agents cannot fingerprint the proxy or decoy.
+    pub expose_debug_headers: bool,
+    /// Maximum concurrent in-flight proxied requests (default 256).
+    pub max_in_flight: usize,
+    /// Request body read timeout in seconds (default 15, prevents Slowloris exhaustion).
+    pub body_read_timeout_secs: u64,
+    /// Bounded tarpit delay in ms for embedded Mirage decoy mode (default 1200ms).
+    pub embedded_decoy_delay_ms: u64,
+}
+
+impl Default for ProxyUpstreams {
+    fn default() -> Self {
+        Self {
+            blue_url: String::new(),
+            green_url: String::new(),
+            decoy_url: "embedded".into(),
+            trust_forwarded_for: false,
+            standby_health_path: None,
+            observe_only: false,
+            expose_debug_headers: false,
+            max_in_flight: 256,
+            body_read_timeout_secs: 15,
+            embedded_decoy_delay_ms: 1_200,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -42,6 +68,7 @@ struct ProxyState {
     upstreams: ProxyUpstreams,
     client: reqwest::Client,
     in_flight: Arc<tokio::sync::Semaphore>,
+    decoy_tarpit: Arc<tokio::sync::Semaphore>,
 }
 
 pub fn build_immune_proxy_router(engine: Arc<InspectEngine>, upstreams: ProxyUpstreams) -> Router {
@@ -51,11 +78,13 @@ pub fn build_immune_proxy_router(engine: Arc<InspectEngine>, upstreams: ProxyUps
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("reqwest client builds");
+    let permits = upstreams.max_in_flight.max(1);
     let state = ProxyState {
         engine,
         upstreams,
         client,
-        in_flight: Arc::new(tokio::sync::Semaphore::new(8)),
+        in_flight: Arc::new(tokio::sync::Semaphore::new(permits)),
+        decoy_tarpit: Arc::new(tokio::sync::Semaphore::new(8)),
     };
     Router::new()
         .route(
@@ -237,9 +266,8 @@ async fn external_decoy(state: &ProxyState, path: &str, ip: &str) -> Response {
     } else {
         "application/json"
     };
-    (
+    let mut resp = (
         [
-            ("x-oir-lane", "DECOY_QUARANTINE"),
             ("content-type", mime),
             ("cache-control", "no-store"),
             ("x-content-type-options", "nosniff"),
@@ -247,7 +275,14 @@ async fn external_decoy(state: &ProxyState, path: &str, ip: &str) -> Response {
         ],
         body,
     )
-        .into_response()
+        .into_response();
+    if state.upstreams.expose_debug_headers {
+        resp.headers_mut().insert(
+            HeaderName::from_static("x-oir-lane"),
+            HeaderValue::from_static("DECOY_QUARANTINE"),
+        );
+    }
+    resp
 }
 
 async fn proxy_handler(State(state): State<ProxyState>, req: Request) -> Response {
@@ -272,10 +307,16 @@ async fn proxy_handler(State(state): State<ProxyState>, req: Request) -> Respons
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let ja4 = headers
-        .get("x-ja4-fingerprint")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
+    // Only trust x-ja4-fingerprint when asserted by a verified loopback TLS edge
+    // so an untrusted internet caller cannot poison another client's JA4 fingerprint.
+    let ja4 = if state.upstreams.trust_forwarded_for {
+        headers
+            .get("x-ja4-fingerprint")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    } else {
+        None
+    };
     let authorization = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
@@ -285,8 +326,9 @@ async fn proxy_handler(State(state): State<ProxyState>, req: Request) -> Respons
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
 
+    let read_timeout = std::time::Duration::from_secs(state.upstreams.body_read_timeout_secs.max(1));
     let body_bytes = match tokio::time::timeout(
-        std::time::Duration::from_secs(60),
+        read_timeout,
         axum::body::to_bytes(req.into_body(), 32 * 1024 * 1024),
     )
     .await
@@ -295,7 +337,7 @@ async fn proxy_handler(State(state): State<ProxyState>, req: Request) -> Respons
         Ok(Ok(b)) => b,
         Ok(Err(_)) => return (StatusCode::PAYLOAD_TOO_LARGE, "Body exceeds limit").into_response(),
     };
-    let preview_len = body_bytes.len().min(4096);
+    let preview_len = body_bytes.len().min(65_536);
     let body_preview = String::from_utf8_lossy(&body_bytes[..preview_len]).to_string();
 
     let verdict = state.engine.evaluate(&RequestContext {
@@ -312,24 +354,38 @@ async fn proxy_handler(State(state): State<ProxyState>, req: Request) -> Respons
 
     let (target_base, lane_label) = match verdict {
         ThreatVerdict::DropEdge { reason, .. } => {
-            return (
-                StatusCode::FORBIDDEN,
-                [("x-oir-lane", "DROP_EDGE")],
-                format!("Blocked by open-immune-rail ({reason})\n"),
-            )
-                .into_response();
+            if state.upstreams.expose_debug_headers {
+                return (
+                    StatusCode::FORBIDDEN,
+                    [("x-oir-lane", "DROP_EDGE")],
+                    format!("Blocked by open-immune-rail ({reason})\n"),
+                )
+                    .into_response();
+            }
+            return (StatusCode::FORBIDDEN, "Forbidden\n").into_response();
         }
         ThreatVerdict::ShuntToDecoy { .. } => {
-            // Zero-config embedded Mirage Cognitive Labyrinth mode!
+            // Zero-config embedded Mirage Cognitive Labyrinth mode with bounded tarpit!
             if state.upstreams.decoy_url.eq_ignore_ascii_case("embedded")
                 || state.upstreams.decoy_url.is_empty()
             {
+                let Ok(_tarpit_permit) = state.decoy_tarpit.clone().try_acquire_owned() else {
+                    return (StatusCode::FORBIDDEN, "Forbidden\n").into_response();
+                };
+                if state.upstreams.embedded_decoy_delay_ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(
+                        state.upstreams.embedded_decoy_delay_ms,
+                    ))
+                    .await;
+                }
                 let honey = state.engine.state.mint_honeytoken(&source_ip, &path);
                 let mut resp = synthesize_cognitive_decoy(&source_ip, &path, &query, &honey.token);
-                resp.headers_mut().insert(
-                    HeaderName::from_static("x-oir-lane"),
-                    HeaderValue::from_static("DECOY_EMBEDDED"),
-                );
+                if state.upstreams.expose_debug_headers {
+                    resp.headers_mut().insert(
+                        HeaderName::from_static("x-oir-lane"),
+                        HeaderValue::from_static("DECOY_EMBEDDED"),
+                    );
+                }
                 return resp;
             }
             return external_decoy(&state, &path, &source_ip).await;
@@ -475,12 +531,15 @@ async fn proxy_handler(State(state): State<ProxyState>, req: Request) -> Respons
                         "new_active_cell": new_cell,
                     }),
                 );
-                return (
-                    StatusCode::BAD_GATEWAY,
-                    [("x-oir-lane", "EXFIL_CIRCUIT_BREAKER_SEVERED")],
-                    "Upstream response severed by open-immune-rail data-loss circuit breaker.\n",
-                )
-                    .into_response();
+                if state.upstreams.expose_debug_headers {
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        [("x-oir-lane", "EXFIL_CIRCUIT_BREAKER_SEVERED")],
+                        "Upstream response severed by open-immune-rail data-loss circuit breaker.\n",
+                    )
+                        .into_response();
+                }
+                return (StatusCode::BAD_GATEWAY, "Bad Gateway\n").into_response();
             }
 
             let mut builder = Response::builder().status(status);
@@ -504,7 +563,9 @@ async fn proxy_handler(State(state): State<ProxyState>, req: Request) -> Respons
                     builder = builder.header(hn, hv);
                 }
             }
-            builder = builder.header("x-oir-lane", lane_label);
+            if state.upstreams.expose_debug_headers {
+                builder = builder.header("x-oir-lane", lane_label);
+            }
             builder
                 .body(Body::from(resp_body))
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
@@ -570,6 +631,7 @@ mod checks {
                 trust_forwarded_for: true,
                 observe_only: true,
                 standby_health_path: None,
+                ..Default::default()
             },
         ))
         .await;
@@ -632,6 +694,7 @@ mod checks {
                 trust_forwarded_for: true,
                 observe_only: false,
                 standby_health_path: None,
+                ..Default::default()
             },
         ))
         .await;
@@ -674,6 +737,7 @@ mod checks {
                 trust_forwarded_for: false,
                 observe_only: false,
                 standby_health_path: Some("/ready".into()),
+                ..Default::default()
             },
         ))
         .await;
@@ -693,5 +757,64 @@ mod checks {
         assert!(!state.promote_ready_green("duplicate"));
         assert_eq!(state.active_cell(), ActiveCell::Green);
         assert_eq!(state.metrics_snapshot().cell_failovers, 1);
+    }
+
+    #[tokio::test]
+    async fn stealth_default_hides_oir_headers_and_ignores_untrusted_ja4() {
+        let state = Arc::new(ImmuneState::new(
+            ProtectedNetworks::default(),
+            Arc::new(ForensicLedger::in_memory(None)),
+            CleanLaneSigner::random(),
+        ));
+        let proxy = local(build_immune_proxy_router(
+            Arc::new(InspectEngine::new(state.clone(), InspectConfig::default())),
+            ProxyUpstreams {
+                blue_url: String::new(),
+                green_url: String::new(),
+                decoy_url: "embedded".into(),
+                trust_forwarded_for: false,
+                embedded_decoy_delay_ms: 0,
+                ..Default::default()
+            },
+        ))
+        .await;
+        // Simulate external client hitting /.env with a spoofed JA4 header (via trust_forwarded_for=true vs false)
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client
+            .get(format!("{proxy}/.env"))
+            .header("x-ja4-fingerprint", "t13d1516h2_spoofed_victim")
+            .send()
+            .await
+            .unwrap();
+        // Loopback is protected, so verify decoy stealth directly on an external IP via forwarded mode:
+        assert!(resp.headers().get("x-oir-lane").is_none());
+        assert!(
+            state
+                .check_ja4_quarantine("t13d1516h2_spoofed_victim")
+                .is_none()
+        );
+
+        let stealth_proxy = local(build_immune_proxy_router(
+            Arc::new(InspectEngine::new(state.clone(), InspectConfig::default())),
+            ProxyUpstreams {
+                decoy_url: "embedded".into(),
+                trust_forwarded_for: true,
+                embedded_decoy_delay_ms: 0,
+                ..Default::default()
+            },
+        ))
+        .await;
+        let decoy_resp = client
+            .get(format!("{stealth_proxy}/.env"))
+            .header("x-forwarded-for", "203.0.113.88")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(decoy_resp.status(), StatusCode::OK);
+        assert!(decoy_resp.headers().get("x-oir-lane").is_none());
+        let body = decoy_resp.text().await.unwrap();
+        assert!(body.contains("sk_live_v2_"));
+        assert!(!body.contains("oir_canary"));
+        assert!(!body.contains("open-immune-rail"));
     }
 }

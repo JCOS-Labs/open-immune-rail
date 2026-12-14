@@ -10,7 +10,7 @@ rule Python_Pth_Startup_Exec_Stealer {
         category = "supply_chain"
     strings:
         $import_exec = "import " ascii
-        $os_sys = /os\.(system|popen|environ)|subprocess\.(Popen|run|check_output)|urllib\.request|requests\.(post|get)|socket\.socket/ ascii
+        $os_sys = /os\.(system|popen)|subprocess\.(Popen|run|check_output)|urllib\.request|requests\.(post|get)|socket\.socket/ ascii
         $b64_eval = /exec\s*\(\s*(base64\.b64decode|compile|__import__)/ ascii
     condition:
         ($import_exec and $os_sys) or $b64_eval

@@ -295,6 +295,7 @@ async fn main() -> Result<()> {
                     decoy_url: decoy,
                     trust_forwarded_for,
                     observe_only,
+                    ..Default::default()
                 },
             );
             let listener = tokio::net::TcpListener::bind(&listen).await?;

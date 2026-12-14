@@ -2,7 +2,9 @@
 
 open-immune-rail is a free, [MIT-licensed](LICENSE) HTTP reverse proxy written in Rust. You can use it to restrict one route while keeping the rest of a self-hosted application available. For example, you can divert guest traffic from a form while signed-in users with a separate, signed credential continue saving their work.
 
-**Experimental.** Start with the local demo. The published v1.0.0 binary predates the changes on `main`. Build from source to use the commands below.
+> **Work in Progress / Experimental:** This repository is an active, evolving open-source experiment shared in good faith to help self-hosters and developers explore route isolation, honeypots, and active defense. It is **not** a finished, polished, or drop-in commercial WAF, and it should not be treated as a complete security solution on its own. Start with the local demo or observe-only mode, test against your own traffic, and keep your existing application auth and firewall controls in place.
+
+**Build note:** The published `v1.0.0` binary predates the hardening changes on `main`. Build from source to run the latest code below.
 
 ## Try it locally
 
@@ -37,7 +39,8 @@ The same executable includes optional file monitoring with YARA-X, checks for li
 ## Before using it with your application
 
 - Keep application authentication enabled. An IP address alone cannot identify a user. A normal login does not issue a proxy credential.
-- The full proxy buffers up to 32 MiB per request and response and accepts eight concurrent requests. It does not support WebSockets or server-sent events.
+- The full proxy buffers up to 32 MiB per request and response, accepts up to 256 concurrent requests (with a 15-second request-body read timeout), and does not support WebSockets or server-sent events. For apps with large uploads or live streaming, prefer **Observe** or **Forward authorization** mode behind Caddy/Nginx.
+- External proxy and decoy responses omit `X-OIR-*` debug headers and product banners by default (`expose_debug_headers = false`), and `X-JA4-Fingerprint` is only trusted when `--trust-forwarded-for` is enabled behind a local TLS edge.
 - A blocked response can follow a successful write. Check the application before retrying.
 - Automatic standby switching is off by default. A successful health check alone cannot tell you whether the standby has current data.
 - The event log defaults to memory. For persistent logs, protect the signing keys and keep a trusted checkpoint on a separate system.

@@ -68,6 +68,9 @@ async fn trial() -> Result<Value> {
             trust_forwarded_for: true,
             standby_health_path: None,
             observe_only: false,
+            expose_debug_headers: true,
+            embedded_decoy_delay_ms: 0,
+            ..Default::default()
         },
     ))
     .await?;
